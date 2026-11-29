@@ -5,9 +5,12 @@ export function observeMcpTransport(transport, emit, shuttingDown = () => false)
   let failed = false;
   const error = () => { failed = true; emit('connection_error', tools.size); };
   transport.onMessage(message => {
-    const request = pending.get(message.id);
+    if (message.method !== undefined || message.id == null) return;
+    // Pi sends integer IDs; some MCP servers echo them as decimal strings.
+    const id = String(message.id);
+    const request = pending.get(id);
     if (!request) return;
-    pending.delete(message.id);
+    pending.delete(id);
     if (message.error) { error(); return; }
     if (request.method === 'initialize' && message.result?.protocolVersion) emit('initialized', 0);
     if (request.method === 'tools/list' && Array.isArray(message.result?.tools)) {
@@ -23,9 +26,9 @@ export function observeMcpTransport(transport, emit, shuttingDown = () => false)
   return Object.assign(transport, {
     async start() { emit('connecting', 0); try { await start(); } catch (e) { error(); throw e; } },
     async send(message) {
-      if (['initialize', 'tools/list'].includes(message.method) && message.id !== undefined)
-        pending.set(message.id, { method: message.method, cursor: message.params?.cursor });
-      try { await send(message); } catch (e) { pending.delete(message.id); error(); throw e; }
+      const tracked = ['initialize', 'tools/list'].includes(message.method) && message.id != null;
+      if (tracked) pending.set(String(message.id), { method: message.method, cursor: message.params?.cursor });
+      try { await send(message); } catch (e) { if (tracked) pending.delete(String(message.id)); error(); throw e; }
     },
     async close() { await close(); if (shuttingDown()) emit('closed', tools.size); },
   });

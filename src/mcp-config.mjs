@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
-// Pi 1.1.0's validator is not a package-root export. Keep this pinned integration
+// Pi's validator is not a package-root export. Keep this pinned integration
 // point here instead of maintaining a second MCP configuration schema.
 const { validateMcpServerConfig } = await import(new URL('./core/mcp-servers.js', import.meta.resolve('@earendil-works/pi-coding-agent')));
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);

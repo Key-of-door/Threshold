@@ -1,7 +1,8 @@
 # MCP capabilities per Run
 
-Available in Threshold 0.2.0-alpha.8 using Pi 1.1.0. Earlier Threshold packages
-do not provide this entry point.
+Threshold introduced Run-local MCP selection in 0.2.0-alpha.8. Version
+0.2.0-alpha.9 uses Pi 1.7.0 and counts discovered tools when a server echoes
+a numeric request ID as a string.
 
 MCP joins Skill and Extension as an optional Run-local file selection. In the
 guided `threshold run` flow, paste an absolute configuration file path at the MCP

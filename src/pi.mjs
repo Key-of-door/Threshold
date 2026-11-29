@@ -15,7 +15,7 @@ export function startPi({ cwd, agentDir, provider, model, env, modelSettings = {
       '--extension', fileURLToPath(new URL('./mcp-extension.ts', import.meta.url))] : []),
     '--extension', extension, '--provider', provider, '--model', model, '--thinking', modelSettings.thinking ?? 'low',
     '--no-session'], { cwd, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, ...env, PI_CODING_AGENT_DIR: agentDir, PI_TELEMETRY: '0', THRESHOLD_MODEL_SETTINGS: JSON.stringify(modelSettings),
+    env: { ...process.env, ...env, PI_CODING_AGENT_DIR: agentDir, THRESHOLD_MODEL_SETTINGS: JSON.stringify(modelSettings),
       THRESHOLD_MCP_SELECTION: JSON.stringify((capabilities.mcp ?? []).map(({ path, sha256 }) => ({ path, sha256 }))) } });
   const bus = new EventEmitter(), pending = new Map();
   let buffer = '', sequence = 0, requestId = 0, closed = false, lastError, forced = false;

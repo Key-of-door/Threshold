@@ -103,7 +103,8 @@ test('CLI -> service -> real Pi executes stdio/HTTP MCP tools, keeps metadata on
       capabilities: { tools: {} }, serverInfo: { name: 'local-http-fixture', version: '1' } };
     if (message.method === 'tools/list') result = { tools: [{ name: 'echo', description: 'Echo fixture', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } }] };
     if (message.method === 'tools/call') { httpCalls.push(message.params); result = { content: [{ type: 'text', text: 'HTTP:' + message.params.arguments.text }] }; }
-    res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
+    // This HTTP peer echoes numeric request IDs as strings; the stdio peer preserves their type.
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: String(message.id), result }));
   });
   const api = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -140,9 +141,11 @@ test('CLI -> service -> real Pi executes stdio/HTTP MCP tools, keeps metadata on
     assert.match(readFileSync(join(home, 'chosen.log'), 'utf8'), /stdio-check/);
     assert.match(JSON.stringify(requests), /MCP:stdio-check/); assert.match(JSON.stringify(requests), /HTTP:http-check/);
     assert.equal(ended.runtimeObservation.mcp.chosen.state, 'closed');
-    assert.equal(ended.runtimeObservation.mcp.http.toolCount, 1);
+    assert.equal(ended.runtimeObservation.mcp.chosen.toolCount, 1);
+    assert.equal(ended.runtimeObservation.mcp.http.toolCount, 1, 'count the discovered tool when the response ID is a string');
     assert.doesNotMatch(JSON.stringify(ended), /PRIVATE_CONFIG_VALUE|Authorization/);
     assert.match(display(ended), /MCP chosen/);
+    assert.match(display(ended), /MCP http\s+closed \/ 1 tools? last discovered/);
     assert.match(help('run'), /--mcp/);
     const caps = ended.capabilities;
     await service.close(); service = await startService({ home: stateHome, agentDir: home, port: 0 });

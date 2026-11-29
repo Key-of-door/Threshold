@@ -1,6 +1,6 @@
 {
   "name": "threshold-lite",
-  "version": "0.2.0-alpha.8",
+  "version": "0.2.0-alpha.9",
   "description": "A small local project service for persistent collaboration across independent Pi agent sessions.",
   "license": "Apache-2.0",
   "repository": {
@@ -35,6 +35,7 @@
     "docs/runtime-validation.md",
     "docs/release-alpha7.md",
     "docs/release-alpha8.md",
+    "docs/release-alpha9.md",
     "docs/tui.md",
     "docs/tui-dogfood.md",
     "docs/design/tui-interaction-v1.md",
@@ -48,8 +49,8 @@
     "demo:restart": "node tests/restart-demo.mjs"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.1.0",
-    "@earendil-works/pi-tui": "1.1.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-tui": "1.7.0",
     "string-width": "8.2.2"
   }
 }
