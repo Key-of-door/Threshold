@@ -18,9 +18,12 @@ export function serviceClient(home, { fetchImpl = fetch, signal } = {}) {
     try { info = JSON.parse(await readFile(join(home, 'server.json'), 'utf8')); }
     catch { throw Object.assign(new Error(`No readable service address in ${home}. Use Service / start, or threshold service start --home "${home}".`), { unavailable: true }); }
     let response, result;
+    const headers = { 'content-type': 'application/json' };
+    if (write && /^\/runs\/[a-f0-9-]+\/capabilities$/.test(path))
+      headers.authorization = 'Bearer '+(await readFile(join(home, 'human.key'), 'utf8')).trim();
     try {
       response = await fetchImpl(new URL(path, info.url), { method: write ? 'POST' : 'GET',
-        headers: { 'content-type': 'application/json' }, body: write ? JSON.stringify(data) : undefined,
+        headers, body: write ? JSON.stringify(data) : undefined,
         redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(write ? 60000 : 5000)]) : AbortSignal.timeout(write ? 60000 : 5000) });
       result = await response.json();
     } catch {
@@ -53,7 +56,7 @@ export async function projectAtCwd(projects, cwd) {
 
 export function runDraft(project, catalog = {}, timeout = 1800) {
   return { provider: catalog.defaultProvider ?? '', model: catalog.defaultModel ?? '', thinking: 'low', contextWindow: '', maxOutputTokens: '',
-    mode: 'interactive', turnTimeoutSeconds: String(timeout), objective: '', workspacePath: project.repo_path, skills: '', extensions: '', mcp: '' };
+    mode: 'interactive', wakeOnPeer: false, turnTimeoutSeconds: String(timeout), objective: '', workspacePath: project.repo_path, skills: '', extensions: '', mcp: '' };
 }
 
 export function runPayload(draft, cwd) {
@@ -73,7 +76,7 @@ export function runPayload(draft, cwd) {
     settings[key] = Number(draft[key]);
   }
   const paths = text => text.split(/\r?\n/).map(p => p.trim()).filter(Boolean).map(p => resolve(cwd, p));
-  return { provider: draft.provider.trim(), model: draft.model.trim(), interactive,
+  return { provider: draft.provider.trim(), model: draft.model.trim(), interactive, ...(interactive && draft.wakeOnPeer ? { wakeOnPeer: true } : {}),
     modelSettings: runSettings(settings), ...(timeout === undefined ? {} : { turnTimeoutSeconds: timeout }),
     ...(draft.objective.trim() ? { objective: draft.objective } : {}), workspacePath: resolve(cwd, draft.workspacePath),
     skills: paths(draft.skills), extensions: paths(draft.extensions), mcp: paths(draft.mcp ?? '') };

@@ -1,13 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 const now = () => new Date().toISOString();
+const unsettled = "(status IN ('starting','running') OR (status='unknown' AND workspace_recovery_json IS NULL))";
 
 export function openStore(path) {
   const db = new DatabaseSync(path);
   try {
   db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
   const version = db.prepare('PRAGMA user_version').get().user_version;
-  if (version > 9) throw new Error('Database is newer than this service');
+  if (version > 11) throw new Error('Database is newer than this service');
   if (version === 0) db.exec(`BEGIN IMMEDIATE;
     CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, repo_path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
     CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL, instructions TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'in_progress');
@@ -45,10 +46,27 @@ export function openStore(path) {
   if (version < 9) db.exec(`BEGIN IMMEDIATE;
     ALTER TABLE runs ADD COLUMN execution_json TEXT;
     PRAGMA user_version=9; COMMIT;`);
+  if (version < 10) db.exec(`BEGIN IMMEDIATE;
+    CREATE TABLE peer_deliveries (
+      message_id INTEGER PRIMARY KEY REFERENCES messages(id),
+      target_run_id TEXT NOT NULL REFERENCES runs(id),
+      reply_to_message_id INTEGER REFERENCES messages(id),
+      delivery_state TEXT NOT NULL CHECK (delivery_state IN ('pending','unconfirmed','accepted'))
+    );
+    CREATE INDEX peer_pending ON peer_deliveries(target_run_id,delivery_state,message_id);
+    PRAGMA user_version=10; COMMIT;`);
+  if (version < 11) db.exec(`BEGIN IMMEDIATE;
+    CREATE TABLE capability_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id),
+      action TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, status TEXT NOT NULL, requested_at TEXT NOT NULL,
+      finished_at TEXT, selection_json TEXT);
+    CREATE INDEX capability_changes_run ON capability_changes(run_id,status,id);
+    PRAGMA user_version=11; COMMIT;`);
+  const effectiveCaps = db.prepare("SELECT selection_json FROM capability_changes WHERE run_id=? AND status='applied' ORDER BY id DESC LIMIT 1");
+  const messageRows = 'SELECT m.*, d.target_run_id, d.reply_to_message_id, d.delivery_state FROM messages m LEFT JOIN peer_deliveries d ON d.message_id=m.id';
   const readRun = row => row ? { ...row,
     execution: row.execution_json ? JSON.parse(row.execution_json) : null, execution_json: undefined,
     modelSettings: row.model_settings_json ? JSON.parse(row.model_settings_json) : null, model_settings_json: undefined,
-    capabilities: row.capabilities_json ? JSON.parse(row.capabilities_json) : null, capabilities_json: undefined,
+    capabilities: JSON.parse(effectiveCaps.get(row.id)?.selection_json ?? row.capabilities_json ?? 'null'), capabilities_json: undefined,
     workspace_recovery: row.workspace_recovery_json ? JSON.parse(row.workspace_recovery_json) : null, workspace_recovery_json: undefined } : undefined;
   db.prepare("UPDATE runs SET status='unknown', error='Service restarted without a process exit observation' WHERE status IN ('starting','running')").run();
   const requiredTask = id => {
@@ -68,6 +86,15 @@ export function openStore(path) {
   };
   return {
     db,
+    beginCapabilityChange(runId, action, kind, path) {
+      return Number(db.prepare("INSERT INTO capability_changes(run_id,action,kind,path,status,requested_at) VALUES (?,?,?,?,'unconfirmed',?)").run(runId,action,kind,path,now()).lastInsertRowid);
+    },
+    finishCapabilityChange(id, status, selection) {
+      db.prepare('UPDATE capability_changes SET status=?, finished_at=?, selection_json=? WHERE id=?').run(status,now(),selection ? JSON.stringify(selection) : null,id);
+    },
+    capabilityHistory(runId) {
+      return db.prepare('SELECT id,action,kind,path,status,requested_at,finished_at FROM capability_changes WHERE run_id=? ORDER BY id').all(runId);
+    },
     createProject(name, repoPath) {
       const existing = db.prepare('SELECT * FROM projects WHERE repo_path=?').get(repoPath);
       if (existing) return existing;
@@ -134,21 +161,42 @@ export function openStore(path) {
         recentRuns: db.prepare('SELECT * FROM runs WHERE task_id=? ORDER BY rowid DESC LIMIT 5').all(id).map(readRun),
         messageInbox: { scope: 'task', ...db.prepare('SELECT COUNT(*) AS count, COALESCE(MAX(id),0) AS latestId FROM messages WHERE task_id=?').get(id) } };
     },
-    sendMessage(taskId, body, runId = null) {
+    sendMessage(taskId, body, runId = null, targetRunId = null, replyTo = null) {
       const task = requiredTask(taskId);
       if (runId) {
         const run = this.run(runId);
         if (!run || requiredTask(run.task_id).project_id !== task.project_id)
           throw Object.assign(new Error('Sender Run must belong to the target Task Project'), { status: 403 });
       }
-      const created_at = now();
-      const { lastInsertRowid } = db.prepare('INSERT INTO messages(task_id,from_run_id,body,created_at) VALUES (?,?,?,?)').run(taskId, runId, body, created_at);
-      return { id: Number(lastInsertRowid), project_id: task.project_id, task_id: taskId, from_run_id: runId,
-        source: runId ? 'agent' : 'client', body, created_at };
+      if (targetRunId !== null) {
+        if (!runId || targetRunId === runId || typeof targetRunId !== 'string' || this.run(targetRunId)?.task_id !== taskId)
+          throw Object.assign(new Error('A peer message needs a sender and a different recipient Run in the addressed Task'), { status: 400 });
+      }
+      if (replyTo !== null && (!targetRunId || !Number.isSafeInteger(replyTo) || !db.prepare(
+        'SELECT 1 FROM messages m JOIN tasks t ON t.id=m.task_id WHERE m.id=? AND t.project_id=?').get(replyTo, task.project_id)))
+        throw Object.assign(new Error('Reply must reference an existing message in this Project and have a recipient Run'), { status: 400 });
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const { lastInsertRowid } = db.prepare('INSERT INTO messages(task_id,from_run_id,body,created_at) VALUES (?,?,?,?)').run(taskId, runId, body, now());
+        if (targetRunId) db.prepare("INSERT INTO peer_deliveries VALUES (?,?,?,'pending')").run(lastInsertRowid, targetRunId, replyTo);
+        const row = db.prepare(messageRows+' WHERE m.id=?').get(lastInsertRowid);
+        db.exec('COMMIT');
+        return { ...row, project_id: task.project_id, source: runId ? 'agent' : 'client' };
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+    },
+    claimPeerMessages(runId) {
+      // One writer. Commit the uncertainty marker before crossing the Pi process boundary.
+      const ids = db.prepare(`UPDATE peer_deliveries SET delivery_state='unconfirmed' WHERE message_id IN
+        (SELECT message_id FROM peer_deliveries WHERE target_run_id=? AND delivery_state='pending' ORDER BY message_id LIMIT 4)
+        RETURNING message_id`).all(runId).map(r => r.message_id);
+      return ids.length ? db.prepare(messageRows+' WHERE m.id IN (SELECT value FROM json_each(?)) ORDER BY m.id').all(JSON.stringify(ids)) : [];
+    },
+    acceptPeerMessages(ids) {
+      db.prepare("UPDATE peer_deliveries SET delivery_state='accepted' WHERE message_id IN (SELECT value FROM json_each(?)) AND delivery_state='unconfirmed'").run(JSON.stringify(ids));
     },
     readMessages(taskId, after = 0, limit = 10) {
       const task = requiredTask(taskId);
-      const rows = db.prepare('SELECT * FROM messages WHERE task_id=? AND id>? ORDER BY id LIMIT ?').all(taskId, after, limit + 1);
+      const rows = db.prepare(messageRows+' WHERE m.task_id=? AND m.id>? ORDER BY m.id LIMIT ?').all(taskId, after, limit + 1);
       const messages = rows.slice(0, limit).map(row => ({ ...row, project_id: task.project_id, source: row.from_run_id ? 'agent' : 'client' }));
       return { scope: 'task', taskId, messages, nextAfter: messages.at(-1)?.id ?? after, hasMore: rows.length > limit };
     },
@@ -166,7 +214,8 @@ export function openStore(path) {
       return this.run(id);
     },
     runCount: () => db.prepare('SELECT COUNT(*) AS n FROM runs').get().n,
-    unsettledRuns: () => db.prepare("SELECT * FROM runs WHERE status IN ('starting','running') OR (status='unknown' AND workspace_recovery_json IS NULL)").all().map(readRun),
+    unsettledRunCount: () => db.prepare(`SELECT COUNT(*) AS n FROM runs WHERE ${unsettled}`).get().n,
+    worktreeOccupied: path => !!db.prepare(`SELECT 1 FROM runs WHERE workspace_path=? AND ${unsettled} LIMIT 1`).get(path),
     recoverWorkspace(id, note) {
       // Client confirmation releases occupancy only. The unobserved outcome stays unknown.
       const recovery = { source: 'client', confirmedAt: now(), note };
@@ -183,12 +232,12 @@ export function openStore(path) {
       const clip = value => value && value.slice(0, 500);
       return { project, tasks: db.prepare('SELECT id FROM tasks WHERE project_id=? ORDER BY rowid DESC').all(projectId).map(({ id }) => {
         const { task, checkpoint, recentRuns, messageInbox } = this.context(id);
-        const messages = db.prepare('SELECT id,from_run_id,body,created_at FROM messages WHERE task_id=? ORDER BY id DESC LIMIT 3').all(id);
+        const messages = db.prepare(messageRows+' WHERE m.task_id=? ORDER BY m.id DESC LIMIT 3').all(id);
         const briefRun = run => ({ id: run.id, status: run.status, objective: clip(run.objective), workspace_path: run.workspace_path,
           started_at: run.started_at, ended_at: run.ended_at, error: run.error, started_by_run_id: run.started_by_run_id,
           workspace_recovery: run.workspace_recovery, execution: run.execution });
         return { id, title: task.title, status: task.status, status_update: task.status_update,
-          unsettledRuns: db.prepare("SELECT * FROM runs WHERE task_id=? AND (status IN ('starting','running') OR (status='unknown' AND workspace_recovery_json IS NULL))").all(id).map(readRun).map(briefRun),
+          unsettledRuns: db.prepare(`SELECT * FROM runs WHERE task_id=? AND ${unsettled}`).all(id).map(readRun).map(briefRun),
           latestRun: recentRuns[0] ? briefRun(recentRuns[0]) : null,
           checkpoint: checkpoint ? { id: checkpoint.id, run_id: checkpoint.run_id, source: checkpoint.source, summary: clip(checkpoint.summary), created_at: checkpoint.created_at } : null,
           messageInbox, recentMessages: messages.map(message => ({ ...message, body: clip(message.body), source: message.from_run_id ? 'agent' : 'client' })) };

@@ -37,7 +37,7 @@ export function loadMcpSelection(files) {
       servers.push({ name, config, source: file.path, scope: 'extension' });
     }
   }
-  return { servers, errors: [], autoEnableCodemode: autoEnableCodemode ?? true };
+  return { servers, errors: [], autoEnableCodemode: autoEnableCodemode ?? true, explicitAutoEnableCodemode: autoEnableCodemode };
 }
 
 export function mcpSummary(entry) {

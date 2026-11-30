@@ -37,7 +37,7 @@ Keep using the current service; do not stop it just to use the TUI. Provider/cre
 
 Every page has one context line at the top (`threshold › Projects › Project › Task › run xxxx`, derived from the
 current page; ancestor segments are clickable) with connection state and last read time on the right, and one hint
-line at the bottom with home-wide slot usage. Between them, identity and page actions stay in a fixed header area,
+line at the bottom with the home-wide unsettled Run count. Between them, identity and page actions stay in a fixed header area,
 content scrolls, and the explicit input target or recovery entry stays in a fixed footer area. On short terminals the
 fixed areas scroll with the page instead. Lists use a `❯` pointer with right-aligned status and short IDs; full IDs
 are on the object's own page. Task overview uses two columns from 110 columns and stacks below that.

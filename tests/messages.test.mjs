@@ -10,6 +10,29 @@ import { openStore } from '../src/store.mjs';
 import { startService } from '../src/service.mjs';
 const temp = () => mkdtempSync(join(tmpdir(), 'threshold-message-test-'));
 
+test('v9 inbox migration keeps old client messages and reserves each addressed message once across a crash', () => {
+  const path = join(temp(), 'old.sqlite');
+  let store = openStore(path);
+  try {
+    const p = store.createProject('Project', '/repo');
+    const task = store.createTask(p.id, 'Review', 'Check'), other = store.createTask(p.id, 'Build', 'Build');
+    const sender = store.startRun(task.id, 'fixture', 'fixture'), target = store.startRun(other.id, 'fixture', 'fixture');
+    store.sendMessage(other.id, 'old client note');
+    store.db.exec('DROP TABLE capability_changes; DROP TABLE peer_deliveries; PRAGMA user_version=9;');
+    store.close(); store = openStore(path);
+    const old = store.readMessages(other.id).messages[0];
+    assert.equal(old.source, 'client'); assert.equal(old.target_run_id, null);
+    const report = store.sendMessage(other.id, 'cross-task result', sender.id, target.id);
+    assert.throws(() => store.sendMessage(task.id, 'wrong inbox', sender.id, target.id), /recipient/);
+    assert.throws(() => store.sendMessage(other.id, 'missing parent', sender.id, target.id, 999), /Reply/);
+    assert.deepEqual(store.claimPeerMessages(target.id).map(m => m.id), [report.id]);
+    store.close(); store = openStore(path);
+    assert.equal(store.run(target.id).status, 'unknown');
+    assert.deepEqual(store.claimPeerMessages(target.id), []);
+    assert.equal(store.readMessages(other.id).messages[1].delivery_state, 'unconfirmed');
+  } finally { store.close(); }
+});
+
 test('inbox pagination is task scoped and non-consuming, including messages appended between pages and restart', () => {
   const path = join(temp(), 'state.sqlite');
   let store = openStore(path);

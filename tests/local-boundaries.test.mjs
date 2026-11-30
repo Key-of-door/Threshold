@@ -48,7 +48,7 @@ test('failed migration rolls back its partial DDL, releases the connection and c
     db.exec('BEGIN IMMEDIATE; ALTER TABLE tasks RENAME TO saved_tasks; COMMIT;');
   } finally { db.close(); }
   const store = openStore(file);
-  try { assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 9); assert.equal(store.db.prepare('SELECT sentinel FROM saved_tasks').get().sentinel, 'keep'); }
+  try { assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 11); assert.equal(store.db.prepare('SELECT sentinel FROM saved_tasks').get().sentinel, 'keep'); }
   finally { store.close(); }
 });
 
@@ -56,7 +56,7 @@ test('v8 upgrade retains history and marks old execution settings as unrecorded'
   const file = join(temp(), 'old.sqlite'); let store = openStore(file);
   const project = store.createProject('Old', '/old'), task = store.createTask(project.id, 'Work', 'Keep');
   const run = store.startRun(task.id, 'fixture', 'fixture'); store.endRun(run.id, { code: 0 });
-  store.db.exec('ALTER TABLE runs DROP COLUMN execution_json; PRAGMA user_version=8;'); store.close();
+  store.db.exec('DROP TABLE capability_changes; DROP TABLE peer_deliveries; ALTER TABLE runs DROP COLUMN execution_json; PRAGMA user_version=8;'); store.close();
   store = openStore(file);
   try { assert.equal(store.run(run.id).execution, null); assert.equal(store.run(run.id).status, 'ended'); assert.equal(store.task(task.id).instructions, 'Keep'); }
   finally { store.close(); }

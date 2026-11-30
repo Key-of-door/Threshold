@@ -9,7 +9,7 @@ export function executionSettings(interactive, seconds) {
 
 export function executionLabel(execution) {
   if (!execution) return 'Not recorded';
-  if (execution.mode === 'interactive') return 'Interactive / no turn deadline';
+  if (execution.mode === 'interactive') return 'Interactive / no turn deadline' + (execution.wakeOnPeer ? ' / peer wake enabled' : '');
   return execution.turnTimeoutSeconds === 0 ? 'Background / no turn deadline'
     : `Background / ${execution.turnTimeoutSeconds}s turn deadline`;
 }

@@ -256,7 +256,9 @@ export class ThresholdTui {
           this.editText(`${form.key}:${key}`, label, value, text => { form.draft[key] = key === 'objective' ? text : text.trim(); });
         }, 38));
       }
-      if (form.draft.mode === 'interactive') blocks.push(T('Interactive / no turn deadline. Waiting still occupies a slot.', 'dim', { indent: 4 }));
+      if (form.draft.mode === 'interactive') blocks.push(
+        item('peer-wake', `[${form.draft.wakeOnPeer ? 'x' : ' '}] Wake when addressed by a peer Run`, () => { form.draft.wakeOnPeer = !form.draft.wakeOnPeer; }),
+        T('Interactive / no turn deadline. Waiting keeps the worktree occupied.', 'dim', { indent: 4 }));
       blocks.push(R(A('models', 'Choose configured model', () => this.chooseModel(form)), A('worktrees', 'Choose existing worktree', () => this.chooseWorktree(form))));
       blocks.push(T('Capabilities default to none on a fresh draft; selected paths do not prove loading or execution.\nContext/output are ceilings, not usage or a total Run budget.', 'dim'));
       blocks.push(...zone('bottom', ...this.retryControls(form.key), R(A('start', 'Start Run', async () => {
@@ -323,7 +325,7 @@ export class ThresholdTui {
   runItem(run, { indent = 0, live, compact = false } = {}) {
     const lines = [live && { text: `${live}${this.dot}live snapshot`, tone: 'accent' },
       run.error && { text: run.error, tone: 'error' },
-      run.status === 'unknown' && { text: run.workspace_recovery ? 'Workspace confirmed reusable; old outcome unknown.' : 'Unresolved exit holds a slot and workspace.', tone: 'warn' },
+      run.status === 'unknown' && { text: run.workspace_recovery ? 'Workspace confirmed reusable; old outcome unknown.' : 'Unresolved exit holds this worktree.', tone: 'warn' },
       run.objective && { text: run.objective, tone: '', clip: true },
       run.workspace_path && { text: run.workspace_path, tone: 'dim', clip: compact }].filter(Boolean);
     return item(`run:${run.id}`, short(run.id), () => this.openRun(run.id), { indent, lead: this.fmt().state(run),
@@ -341,16 +343,16 @@ export class ThresholdTui {
     blocks.push(...projects.map(p => item(`project:${p.id}`, p.name, () => this.openBoard(p.id), {
       right: { text: `${p.archived_at ? `archived${this.dot}` : ''}${short(p.id)}`, tone: p.archived_at ? 'warn' : 'dim' }, lines: [p.repo_path] })));
     if (!projects.length) blocks.push(T('No Projects loaded. Inspect Service or register a repository.'));
-    if (runs.length) blocks.push(section('Unresolved Runs', { text: 'service slots held in this home', tone: 'warn' }),
+    if (runs.length) blocks.push(section('Unresolved Runs', { text: 'worktrees held in this home', tone: 'warn' }),
       ...runs.map(r => this.unresolvedItem(r, 'Inspect the old worker and workspace before recovery. Outcome remains unknown.')));
     return blocks;
   }
   boardBlocks() {
     const b = this.board; if (!b) return [T('Loading Project Board…', 'dim')];
-    const r = b.resources, full = r.unsettled >= r.maxParallelRuns;
+    const r = b.resources;
     const blocks = zone('top', heading(b.project.name, { right: { text: `project ${b.project.id}`, tone: 'dim' } }), T(b.project.repo_path, 'dim'),
       b.project.archived_at && T('Archived / history retained', 'warn'),
-      T(`Home capacity ${r.unsettled}/${r.maxParallelRuns} slots unsettled${this.dot}${r.started}/${r.maxRuns} starts (${r.remainingStarts} left)${this.dot}background default ${r.defaultTurnTimeoutSeconds ?? 'not recorded'}s${this.dot}shared by all Projects in this home`, full ? 'warn' : 'dim'),
+      T(`${r.unsettled} unsettled Runs${this.dot}${r.started} historical starts${this.dot}background default ${r.defaultTurnTimeoutSeconds ?? 'not recorded'}s${this.dot}shared by all Projects in this home`, 'dim'),
       R(A('create-task', 'Create Task', () => this.createTask(), Boolean(b.project.archived_at)), A('archive', b.project.archived_at ? 'Restore Project' : 'Archive Project', () => this.archiveProject())));
     blocks.push(section('Work', `${b.tasks.length} Task${b.tasks.length === 1 ? '' : 's'}${this.dot}previews; open a Task for full text`));
     b.tasks.forEach((task, i) => {
@@ -414,7 +416,7 @@ export class ThresholdTui {
         ...this.retryControls(`message:${v.task.id}`),
         R(A('write-message', 'Write to Task inbox', () => this.messageEditor(), !this.connected || this.gate.uncertain.has(`message:${v.task.id}`))));
       for (const m of this.messages?.messages ?? []) {
-        blocks.push(section(`#${m.id}`, { text: `${m.source}${m.from_run_id ? `${this.dot}run ${short(m.from_run_id)}` : ''}${this.dot}${when(m.created_at)}`, tone: 'dim' }), T(m.body, '', { indent: 2 }));
+        blocks.push(section(`#${m.id}`, { text: `${m.source}${m.from_run_id ? `${this.dot}run ${short(m.from_run_id)}` : ''}${m.target_run_id ? `${this.dot}to run ${short(m.target_run_id)} / ${m.delivery_state}` : ''}${this.dot}${when(m.created_at)}`, tone: 'dim' }), T(m.body, '', { indent: 2 }));
         blocks.push(...this.timestampDetails(`message:${v.task.id}:${m.id}`, m.created_at));
         if (m.from_run_id) blocks.push(R(A(`source:${m.id}`, 'Inspect sender Run / source Task', () => this.openRun(m.from_run_id, true))));
       }
@@ -457,7 +459,7 @@ export class ThresholdTui {
     const blocks = zone('top',
       heading(`${this.dot.trimStart()}${phase ? `${phase}${this.dot}live snapshot` : 'live activity unavailable'}`, { lead: this.fmt().state(r), tone: phase && live.active ? 'accent' : 'dim', right: { text: executionLabel(r.execution), tone: 'dim' } }),
       T(`${r.provider} / ${r.model} ${this.dot} ${r.workspace_path ?? 'workspace not recorded'}`, 'dim'),
-      T(`Run ${r.id}${live?.available ? `${this.dot}queued ${live.queued}${this.dot}${live.resources.unsettled}/${live.resources.maxParallelRuns} home slots` : ''}`, 'dim'),
+      T(`Run ${r.id}${live?.available ? `${this.dot}queued ${live.queued}${this.dot}${live.resources.unsettled} unsettled in home` : ''}`, 'dim'),
       r.error && T(r.error, 'error'),
       typeof r.exit_code === 'number' && T(`Observed exit code: ${r.exit_code}`, r.exit_code === 0 ? 'dim' : 'error'),
       r.execution?.stopReason && T(`Stop reason: ${r.execution.stopReason}`, 'dim'),
@@ -465,7 +467,22 @@ export class ThresholdTui {
         A('detach', 'Back to Task', () => this.openTask(r.task_id)), A('new-run', 'Start fresh Run', () => this.newRun(), Boolean(this.project?.archived_at)),
         ...(active(r) ? [A('stop-run', 'Stop this Run', async () => { await this.write(`stop:${r.id}`, `/runs/${r.id}/stop`, {}); this.notice = 'Stop requested. Await exit observation; Task state unchanged.'; await this.refresh(); }, !this.connected || live?.phase === 'stopping', { tone: 'warn' })] : [])),
       ...(active(r) ? this.retryControls(`stop:${r.id}`) : []));
-    if (this.page === 'inspect') blocks.push(T(display(r, { ascii: this.options.ascii, columns: this.terminal.columns })), R(A('run-git', 'Observe this Run workspace', () => this.showGit(r.workspace_path))));
+    if (this.page === 'inspect') {
+      blocks.push(T(display(r, { ascii: this.options.ascii, columns: this.terminal.columns })), R(A('run-git', 'Observe this Run workspace', () => this.showGit(r.workspace_path))));
+      if (r.execution?.mode === 'interactive' && active(r)) {
+        const disabled = !this.connected || live?.phase !== 'waiting for input';
+        for (const [kind, files] of [['skill', r.capabilities?.skills], ['mcp', r.capabilities?.mcp]]) {
+          const key = `cap:${r.id}:${kind}`;
+          const change = async (action, path) => {
+            await this.write(key, `/runs/${r.id}/capabilities`, { action, kind, path });
+            await this.refresh();
+          };
+          blocks.push(...this.retryControls(key), R(A('attach-'+kind, 'Attach '+kind, () =>
+            this.editText(key, 'Absolute '+kind+' path', '', path => change('attach', path.trim()), { submitLabel: 'Attach' }), disabled || this.gate.uncertain.has(key))));
+          for (const file of files ?? []) blocks.push(R(A('detach-'+file.path, 'Detach '+file.path, () => change('detach', file.path), disabled || this.gate.uncertain.has(key))));
+        }
+      }
+    }
     else blocks.push(...this.activityBlocks(live));
     if (active(r)) {
       const accepting = this.connected && live?.active && live.phase !== 'stopping';
@@ -473,7 +490,7 @@ export class ThresholdTui {
         T(accepting ? `Input goes to run ${short(r.id)} only${this.dot}not the Task inbox` : 'Not accepting input now (disconnected, stopping or no active live observation). Drafts are kept.', accepting ? 'dim' : 'warn'),
         R(A('input', 'Send input to this Run', () => this.runEditor(), !accepting || this.gate.uncertain.has(`input:${r.id}`), { tone: 'accent' }))));
     } else if (r.status === 'unknown') {
-      blocks.push(...zone('bottom', T(r.workspace_recovery ? 'Workspace confirmed reusable; old outcome remains unknown.' : 'Unresolved exit holds a slot and workspace. Independently check the old worker.', 'warn'),
+      blocks.push(...zone('bottom', T(r.workspace_recovery ? 'Workspace confirmed reusable; old outcome remains unknown.' : 'Unresolved exit holds this worktree. Independently check the old worker.', 'warn'),
         !r.workspace_recovery && R(A('recover', 'Recover workspace occupancy', () => this.recoverRun()))));
     } else blocks.push(...zone('bottom', T(`Run ended. Task remains ${this.task.task.status}. ${this.task.checkpoint?.run_id === r.id ? 'Checkpoint saved '+when(this.task.checkpoint.created_at) : 'No latest checkpoint from this Run. Latest: '+(this.task.checkpoint ? when(this.task.checkpoint.created_at)+' / run '+short(this.task.checkpoint.run_id) : 'not saved')}`, 'dim')));
     return blocks;
@@ -534,9 +551,11 @@ export class ThresholdTui {
         }, { description: `Home: ${this.home}\nThis affects all Projects in this service home.` });
       }, !this.connected, { tone: 'warn' }))),
       T(s ? display(s, { home: this.home, ascii: this.options.ascii }) : 'Inspect service…')];
+    const counts = this.index.runCounts;
+    if (this.connected && counts) blocks.push(T(`${counts.unsettled} unsettled Runs${this.dot}${counts.started} historical starts in this home`, 'dim'));
     const runs = this.index.unresolvedRuns ?? [];
-    if (runs.length) blocks.push(section('Unresolved Runs', { text: 'service slots held', tone: 'warn' }),
-      ...runs.map(r => this.unresolvedItem(r, 'Unresolved workspace; holds a service slot.')));
+    if (runs.length) blocks.push(section('Unresolved Runs', { text: 'worktrees held', tone: 'warn' }),
+      ...runs.map(r => this.unresolvedItem(r, 'Worker exit unconfirmed.')));
     return blocks;
   }
   commandBlocks() {
@@ -549,7 +568,7 @@ export class ThresholdTui {
         if (d.kind.trim() === 'run') await this.openRun(id); else await this.openTask(id);
       }, { write: false, submitLabel: 'Open' }), { lines: ['Unique hexadecimal prefix; scoped to the current Project when one is selected.'] }),
       item('new', 'Start fresh Run', () => this.newRun(), { disabled: !this.task?.project || Boolean(this.project?.archived_at), lines: [target ? `Target Task: ${target}` : 'Select a Task first.'] }),
-      item('service', 'Service', () => { this.setPage('service'); return this.refresh(); }, { lines: ['Home, address, capacity, unresolved occupancy; explicit start / stop.'] }),
+      item('service', 'Service', () => { this.setPage('service'); return this.refresh(); }, { lines: ['Home, address, Run counts and unresolved worktrees; explicit start / stop.'] }),
       item('help', 'Keyboard / mouse / limitations', () => { this.detail = 'Tab / Shift+Tab or arrows: select; Tab at the edge of an area moves to the next area. Enter: activate.\nMouse: click actions, wheel to scroll, drag prose to select/copy.\nCtrl+P or / outside editors: commands. Ctrl+R: refresh. Esc: back.\nEditor: Enter inserts newline; Ctrl+S or explicit button submits; Ctrl+Enter where supported. Tab moves to buttons; Esc keeps draft.\nCtrl+C / Quit: leave UI only; never stop Run/service.\nPageUp/PageDown scroll. Ctrl+Shift+F searches the scrolling document (fixed header/footer areas are not searched).\n--no-mouse disables mouse capture; --no-color and --ascii supported.\n\nDrafts are in this TUI process only; exiting loses unsent drafts.\nLive window is bounded and unavailable after service restart.\nNo token streaming, full tool output, automatic test verification or durable transcript.\nGit/file reads are on demand and tied to a workspace.\nTimes are local wall-clock renderings; raw ISO values remain in Inspect and CLI --json.\nProvider setup remains threshold setup; no credentials are shown here.'; this.setPage('detail'); }),
       item('quit', 'Quit view', () => this.close(), { lines: ['Leaves the UI only. Workers and the service keep running.'] })];
   }
@@ -598,8 +617,8 @@ export class ThresholdTui {
       : this.connected ? { text: `connected${this.dot}read ${clock(this.lastRead)}`, short: clock(this.lastRead), tone: 'dim' } : { text: `! offline${this.dot}last read ${clock(this.lastRead)}`, short: '! offline', tone: 'warn' };
     this.bar.setBlocks([bar([{ text: 'threshold', tone: 'focus' }, ...this.crumbs()], [connection])]);
     this.bar.inert = Boolean(this.edit);
-    const resources = this.board?.resources ?? (this.live?.available ? this.live.resources : null);
-    this.footer.setBlocks([bar([{ text: this.hints(), tone: 'dim' }], resources ? [{ text: `home slots ${resources.unsettled}/${resources.maxParallelRuns}`, tone: resources.unsettled >= resources.maxParallelRuns ? 'warn' : 'dim' }] : [])]);
+    const resources = ['projects', 'service'].includes(this.page) ? this.index.runCounts : this.live?.resources ?? this.board?.resources;
+    this.footer.setBlocks([bar([{ text: this.hints(), tone: 'dim' }], resources ? [{ text: `home: ${resources.unsettled} unsettled`, tone: 'dim' }] : [])]);
     const notes = [this.gate.pending && T('Submitting one write… do not repeat. Closing may leave the result unconfirmed.', 'warn'),
       this.error && T(this.error, 'error'), this.notice && T(this.notice, 'accent')].filter(Boolean);
     const all = this.blocks();

@@ -178,7 +178,7 @@ Full Task checkpoints, messages, Run inspection and stored text are unchanged. B
 static snapshots; `run attach` is the separate live view. Activity marks do not claim progress.
 
 An ended Run is displayed neutrally. Recorded errors, nonzero exits and unknown state remain explicit;
-none of these updates the Task assessment. Service budget figures apply across all Projects in that home.
+none of these updates the Task assessment. Run counts apply across all Projects in that home.
 Capability labels come from selected paths, and do not imply a built-in role or verified extension execution.
 Unavailable runtime observations after restart are not displayed as zero activity.
 
@@ -247,7 +247,7 @@ The service API and peer launch route accept `turnTimeoutSeconds`; omission uses
 never inherits a caller's override. Board resources expose `defaultTurnTimeoutSeconds`.
 
 Run creation/detail, Board and attach show the selected policy. Run JSON persists
-`execution: { mode, turnTimeoutSeconds, stopReason? }`. Interactive Runs use a null timeout;
+`execution: { mode, turnTimeoutSeconds, wakeOnPeer?, stopReason? }`. Interactive Runs use a null timeout;
 historical Runs have `execution: null` rather than guessed limits. Schema v9 adds this nullable Run metadata.
 `stopReason` records timeout, client stop or service stop; an `_idle` suffix means the service observed
 an interactive Run waiting with no pending/queued input at the stop request.
@@ -275,8 +275,7 @@ inspect subsequent activity before resending. The service accepts at most one pe
 and limits the observed pending queue to 16. Ended Runs reject input rather than starting a replacement.
 
 `/detach`, Ctrl+C or closing the terminal leaves the worker alone. `run stop` explicitly interrupts one
-worker; `service stop` stops all managed workers. Idle interactive workers continue to occupy slots and
-their worktrees. Board shows their live interaction phase where available. Waiting is still durable Run
+worker; `service stop` stops all managed workers. Idle interactive workers continue to occupy their worktrees. Board shows their live interaction phase where available. Waiting is still durable Run
 status `running`, and says nothing about Task completion. Interactive conversations have no fixed lifetime;
 provider, context and operating-system limits still apply. No idle auto-stop is introduced.
 
@@ -326,7 +325,7 @@ threshold project restore PROJECT_ID
 
 Both commands accept a unique short ID, or `--project ID`. Archiving hides the Project and its Tasks
 from the default global index and selection menus. It keeps the repository, files, Task assessments,
-Runs, checkpoints, messages and decisions. No worker is stopped and no historical-start budget is reset.
+Runs, checkpoints, messages and decisions. Archived Runs still count toward the home's historical start total.
 This is reversible organization, not deletion or a read-only lock on history.
 
 Archive refuses a Project with a starting/running Run or an unresolved `unknown` Run. Stop active work
@@ -367,7 +366,7 @@ threshold task update --task ID --status in_progress --note "A remaining issue n
 ```
 
 Message reads do not consume messages or mark them globally read; use the returned next cursor for more.
-Messages are scoped to the Task, not a named recipient. There is no automatic notification or launch.
+Messages belong to the destination Task inbox. A plain Task note is available on the next read.
 Checkpoint describes the work's stopping point; Message carries a particular request/finding/reply.
 Task status is an attributed work assessment, not proof of correctness or Human approval.
 
@@ -389,8 +388,7 @@ and the message remains available after that Run ends or the service restarts.
 
 The target's next Run can discover the inbox through `read_task`, then page through it with
 `read_messages`. Other same-Project Runs can read it through `read_project_board({taskId, after})`.
-Readability does not guarantee that a worker has read or acted on it. There is no automatic
-notification or worker launch, and this is not private mail or an OS security boundary.
+Every collaborator in the Project can inspect the inbox. The sender may also address one existing Run.
 
 A peer finding is ordinary message text, not a separate assessment type, approval or status
 transition. Evidence references are not automatically verified. Corrections append new messages;
@@ -401,7 +399,23 @@ cross-Task status-write authority, and this mechanism does not guarantee status 
 The CLI's existing `message send --task ID` addresses the selected Task as a local client.
 Run-originated writes use the authenticated Run identity; callers cannot choose another sender.
 If a write response is lost, inspect the destination inbox before retrying: another send appends
-another message. No new entity, schema migration or message enum is introduced by this increment.
+another message.
+
+### Wake an idle Run with a peer's evidence
+
+Start the receiver with `threshold run --attach --wake-on-peer`, or select **Wake when addressed by a peer Run** on the TUI New Run form. The launch API accepts `interactive: true, wakeOnPeer: true`. This option defaults off. Detaching the terminal leaves the receiver available while its worker is alive.
+
+From a second Run, call the existing tool with the receiver's full Run ID:
+
+```js
+send_message({ targetRunId: "FULL_RECEIVER_RUN_ID", body: "I reproduced the failure with node --test. The zero case returned 3. Please check in your worktree." })
+```
+
+The service derives the destination Task from the receiver and the sender from its credential. Both Runs must belong to the same Project. An explicit `taskId` must match the receiver's Task. A targeted reply may include `replyToMessageId` referencing a message in that Project.
+
+Busy recipients finish their current work. After Pi settles, an opted-in receiver takes up to four pending messages in ID order in one prompt. It can verify the claims, act, defer or end the turn. Each Run has three automatic wakes until the next accepted local client input. Surplus messages stay in the inbox. Stop ends the worker. An ended, unknown, background or opted-out Run keeps its addressed messages as inbox records.
+
+Read the destination Task's messages to inspect `from_run_id`, `target_run_id`, `reply_to_message_id` and `delivery_state`. A targeted message starts as `pending`. The service durably marks an attempt `unconfirmed` before sending and marks it `accepted` when Pi acknowledges the prompt. To establish what the receiver actually did, inspect its public activity, checkpoint and workspace. If the connection fails during dispatch, inspect before sending another message. Restart preserves the delivery record and never automatically replays the attempt or assigns it to a replacement Run. Schema v10 adds these delivery records alongside existing inbox messages.
 
 ## Optional capabilities and worktrees
 
@@ -417,6 +431,24 @@ Installed does not mean active. Entry path/SHA is selection metadata, not a full
 The guided CLI and TUI New Run form also accept absolute MCP JSON file paths. Only selected files are
 loaded; no global or project `mcp.json` is merged. See [MCP capabilities](mcp.md) for the format,
 PyCharm setup, runtime observations and authentication limits.
+
+### Change skills and MCP during an interactive Run
+
+In the development checkout, wait for **waiting for input** and type an operator command directly in the attached CLI. The path after the kind is taken as one argument, including spaces.
+
+```text
+/cap attach skill E:\my project\skills\review\SKILL.md
+/cap attach mcp E:\my project\pycharm.json
+/cap detach skill E:\my project\skills\review\SKILL.md
+/cap detach mcp E:\my project\pycharm.json
+```
+
+The TUI offers **Attach skill**, **Attach mcp** and per-file detach actions under **Run → Inspect / configuration**. From another terminal use `threshold capability attach --run ID --skill ABSOLUTE_PATH` or `threshold capability detach --run ID --mcp ABSOLUTE_PATH`. Each accepts one file, using either flag. A Skill directory containing `SKILL.md` also works.
+
+- The selection changes inside the same Pi worker and session. The operation itself makes zero model calls. Send your next input normally. A busy worker returns a conflict; submit the change when it settles. Background Runs and executable Extension entries retain their startup selection.
+- A newly attached Skill contributes its guidance on the next turn. `/skill:name` can explicitly invoke an active Skill. After detach, earlier text and tool results remain in the conversation; the next turn identifies the current selection and treats prior detached guidance as history. Detaching before the next turn also cancels the pending guidance.
+- MCP uses the server's configured direct, codemode or deferred exposure. Detaching withdraws its tools and closes the Run's transport. Other selected servers keep their connections. A remote HTTP server or an external IDE retains its own lifecycle. To adopt edits to a selected file, detach and attach it again.
+- Inspect the Run with `threshold status --run ID` or its full JSON with `--json`. The history records confirmed changes, failed attempts, and attempts whose result could not be confirmed. An unconfirmed control operation pauses further inputs; inspect before stopping that worker. Historical selection survives service restart. Starting a different Run always begins with its own selection.
 
 Use ordinary `git worktree` for parallel edits. The service checks same-repository roots and managed
 workspace occupancy. This is not OS isolation. The service owns workers; one scheduler Run ending does
@@ -452,8 +484,11 @@ precedence over the installed npm command. Open a fresh terminal, or remove only
   If it is the intended service, use its original home and normal stop path. A different independent
   service can use a different `--home` and `service start --port NUMBER` (`0` chooses a free port).
   Do not change ports to start a second service against a home whose old process is still alive.
-- Run limit: inspect Board. `--max-runs` counts all historical starts in this home, including failed starts;
-  `--max-parallel-runs` includes unknown exits until explicit workspace recovery. Configure deliberately; don't delete history to replenish quota.
+- `threshold status --all` and Board show unsettled Runs and historical starts across every Project in the home.
+  Each created Run counts once, including workers that later failed. Rejected launch requests create no Run.
+  These counts have no quota. The service accepts and ignores `--max-parallel-runs` and `--max-runs` in older startup scripts.
+  In JSON, the historical count is `runCounts.started` in `status --all` and `resources.started` on Board.
+  The former Board limit fields (`maxParallelRuns`, `maxRuns`, `remainingStarts`) are `null`.
 - Stale lock / unknown exit: `threshold service status` shows recorded PIDs and exact marker paths.
   A present PID is not proof of process identity; an absent PID does not establish that descendants exited.
   Inspect the old service, workers and workspace before intervention. Remove stale
@@ -483,7 +518,7 @@ Interrupted/failed Runs keep their error; a successful stop request doesn't turn
 ### Recover an unknown Run's workspace
 
 After a service restart, previously starting/running Runs become `unknown`. They still occupy their
-worktree and a parallel slot because the new service cannot establish the old worker's exit. `run stop`
+worktree because the new service cannot establish the old worker's exit. `run stop`
 cannot stop an unowned process. First independently check that the old worker is gone and inspect the
 workspace and any relevant external effects. Only when you have confirmed the workspace is reusable:
 
@@ -497,7 +532,7 @@ Use `--project ID` to scope an ambiguous lookup. `threshold status --all` lists 
 Run detail provides a recovery command. Both the confirmation flag and a nonempty note are required. This records `workspace_recovery` with `source: client`, a server
 timestamp and your note, and releases only that old Run's occupancy. Its `status` remains `unknown`;
 session ID, error, exit code and end time are unchanged. It does not establish absent external effects,
-restore the old conversation, change Task status or replenish the historical-start budget. Repeating the
+restore the old conversation or change the Task status or historical start count. Repeating the
 command returns the first recovery record unchanged, even if a new worker now occupies the worktree.
 Start a fresh Run normally after recovery. Active/ended Runs cannot use this path.
 

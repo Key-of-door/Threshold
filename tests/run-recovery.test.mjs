@@ -21,7 +21,7 @@ test('restart UNKNOWN retains occupancy until explicit client recovery, without 
   const old = store.startRun(task.id, 'fixture', 'fixture', 'Old work', undefined, repo);
   store.running(old.id, 'old-session');
   // Persist exactly the pre-release v5 layout, exercising the additive migration on restart.
-  store.db.exec('ALTER TABLE runs DROP COLUMN execution_json; ALTER TABLE runs DROP COLUMN model_settings_json; ALTER TABLE runs DROP COLUMN workspace_recovery_json; ALTER TABLE projects DROP COLUMN archived_at; PRAGMA user_version=5;');
+  store.db.exec('DROP TABLE capability_changes; DROP TABLE peer_deliveries; ALTER TABLE runs DROP COLUMN execution_json; ALTER TABLE runs DROP COLUMN model_settings_json; ALTER TABLE runs DROP COLUMN workspace_recovery_json; ALTER TABLE projects DROP COLUMN archived_at; PRAGMA user_version=5;');
   store.close();
   let starts = 0, stops = 0;
   const workerFactory = () => {
@@ -31,7 +31,7 @@ test('restart UNKNOWN retains occupancy until explicit client recovery, without 
     return { request: async () => ({ sessionId: 'new-session' }), turn: () => ended,
       stop: async () => { stops++; finish(); return { code: 0 }; } };
   };
-  const options = { home, agentDir: home, port: 0, maxParallelRuns: 1, maxRuns: 4, workerFactory };
+  const options = { home, agentDir: home, port: 0, workerFactory };
   let service = await startService(options);
   const call = async (path, data) => {
     const r = await fetch(service.url + path, { method: data === undefined ? 'GET' : 'POST',
@@ -55,7 +55,7 @@ test('restart UNKNOWN retains occupancy until explicit client recovery, without 
     assert.equal((await launch()).status, 409);
     let board = (await call(boardPath)).body;
     assert.equal(board.resources.unsettled, 1); assert.equal(board.tasks[0].unsettledRuns.length, 1);
-    assert.match(display(unknown), /Still holds a slot\/worktree/);
+    assert.match(display(unknown), /Still holds this worktree/);
     assert.doesNotMatch(display(unknown), /threshold run stop/);
 
     const note = 'Checked old worker is gone and workspace is reusable';
@@ -73,7 +73,7 @@ test('restart UNKNOWN retains occupancy until explicit client recovery, without 
     assert.match(display(recovered), /Old outcome remains unknown/);
     assert.match(display(recovered), /Exit code\s+Not observed/);
     board = (await call(boardPath)).body;
-    assert.equal(board.resources.unsettled, 0); assert.equal(board.resources.started, 1); assert.equal(board.resources.remainingStarts, 3);
+    assert.equal(board.resources.unsettled, 0); assert.equal(board.resources.started, 1); assert.equal(board.resources.remainingStarts, null);
     assert.equal(board.tasks[0].unsettledRuns.length, 0); assert.equal(board.tasks[0].status, 'in_progress');
     assert.deepEqual(board.tasks[0].latestRun.workspace_recovery, recovered.workspace_recovery);
     assert.match(display(board), /Workspace manually confirmed reusable; old outcome unknown/);

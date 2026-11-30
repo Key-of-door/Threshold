@@ -41,7 +41,7 @@ const normal = { provider: 'fixture', model: 'fixture', objective: 'Work' };
 
 test('peers use distinct worktrees, retain workers after scheduler exits, and a new scheduler reads shared progress', async () => {
   const env = setup();
-  const service = await startService({ ...env, agentDir: env.home, port: 0, maxRuns: 6 });
+  const service = await startService({ ...env, agentDir: env.home, port: 0 });
   const call = client(service);
   try {
     const { project, task } = await create(call, env.repo);
@@ -93,13 +93,23 @@ test('peers use distinct worktrees, retain workers after scheduler exits, and a 
   } finally { await service.close(); }
 });
 
-test('all launch routes share concurrent and durable cumulative limits; invalid workspace starts nothing', async () => {
+test('client and peer launches exceed the former limits and historical starts survive restart', async () => {
   const env = setup();
-  let service = await startService({ ...env, agentDir: env.home, port: 0, maxParallelRuns: 2, maxRuns: 3 });
+  const store = openStore(join(env.home, 'project.sqlite'));
+  const past = store.createProject('Past', join(env.home, 'past'));
+  const pastTask = store.createTask(past.id, 'Previous work', 'Archived history');
+  for (let i = 0; i < 100; i++) {
+    const run = store.startRun(pastTask.id, 'fixture', 'fixture');
+    store.endRun(run.id, { code: 0 });
+  }
+  store.archiveProject(past.id);
+  store.close();
+  const options = { ...env, agentDir: env.home, port: 0 };
+  let service = await startService(options);
   let call = client(service);
   try {
     const { project, task } = await create(call, env.repo);
-    const s = (await call(`/tasks/${task.id}/runs`, normal)).data;
+    assert.equal((await call(`/tasks/${task.id}/runs`, normal)).status, 202);
     const key = env.workers[0].key;
     const foreign = join(env.home, 'foreign'); git(env.home, 'init', foreign);
     assert.equal((await call(`/tasks/${task.id}/runs`, { ...normal, workspacePath: foreign })).status, 400);
@@ -107,31 +117,47 @@ test('all launch routes share concurrent and durable cumulative limits; invalid 
       call('/agent/project/runs', { taskId: task.id, workspacePath: env.a, objective: 'First' }, key),
       call(`/tasks/${task.id}/runs`, { ...normal, workspacePath: env.b }),
     ]);
-    assert.deepEqual(attempts.map(r => r.status).sort(), [202, 429]);
-    assert.equal(env.workers.length, 2);
-    await call(`/runs/${s.id}/stop`, {});
+    assert.deepEqual(attempts.map(r => r.status), [202, 202]);
+    const { task: otherTask } = await create(call, foreign);
+    const extra = join(env.home, 'extra');
+    git(env.repo, 'worktree', 'add', '--detach', extra);
+    const additional = await Promise.all([
+      call('/agent/project/runs', { taskId: task.id, workspacePath: extra, objective: 'Peer' }, key),
+      call(`/tasks/${otherTask.id}/runs`, normal),
+    ]);
+    assert.deepEqual(additional.map(r => r.status), [202, 202]);
+    const duplicate = await call(`/tasks/${task.id}/runs`, normal);
+    assert.equal(duplicate.status, 409);
+    const resources = (await call(`/projects/${project.id}/board`)).data.resources;
+    assert.equal(resources.unsettled, 5); assert.equal(resources.started, 105);
+    assert.deepEqual((await call('/status')).data.runCounts, { unsettled: 5, started: 105 });
+    assert.equal(resources.maxParallelRuns, null); assert.equal(resources.maxRuns, null); assert.equal(resources.remainingStarts, null);
+    assert.equal(env.workers.length, 5);
     await service.close();
-    service = await startService({ ...env, agentDir: env.home, port: 0, maxParallelRuns: 2, maxRuns: 3 }); call = client(service);
+    service = await startService(options); call = client(service);
+    const afterRestart = (await call('/status')).data.runCounts;
+    assert.equal(afterRestart.unsettled, 0); assert.equal(afterRestart.started, 105);
     assert.equal((await call(`/tasks/${task.id}/runs`, normal)).status, 202);
-    assert.equal((await call(`/tasks/${task.id}/runs`, { ...normal, workspacePath: env.b })).status, 429);
     const board = (await call(`/projects/${project.id}/board`)).data;
-    assert.equal(board.resources.started, 3); assert.equal(board.resources.remainingStarts, 0);
+    assert.equal(board.resources.unsettled, 1); assert.equal(board.resources.started, 106);
   } finally { await service.close(); }
 });
 
-test('an unknown exit retains its workspace and a resource slot after restart', async () => {
+test('an unknown exit blocks only its own worktree after restart', async () => {
   const env = setup();
   const store = openStore(join(env.home, 'project.sqlite'));
   const project = store.createProject('Project', env.repo), task = store.createTask(project.id, 'Task', 'Work');
   const run = store.startRun(task.id, 'fixture', 'fixture', null, undefined, env.a);
   store.running(run.id, 'lost-session'); store.close();
-  const service = await startService({ ...env, agentDir: env.home, port: 0, maxParallelRuns: 1 });
+  const service = await startService({ ...env, agentDir: env.home, port: 0 });
   const call = client(service);
   try {
     assert.equal((await call(`/tasks/${task.id}/runs`, { ...normal, workspacePath: env.a })).status, 409);
-    assert.equal((await call(`/tasks/${task.id}/runs`, normal)).status, 429);
+    assert.equal((await call(`/tasks/${task.id}/runs`, normal)).status, 202);
     const board = (await call(`/projects/${project.id}/board`)).data;
-    assert.equal(board.tasks[0].status, 'in_progress'); assert.equal(board.tasks[0].unsettledRuns[0].status, 'unknown');
-    assert.equal(env.workers.length, 0);
+    assert.equal(board.tasks[0].status, 'in_progress');
+    assert.equal(board.tasks[0].unsettledRuns.find(r => r.id === run.id).status, 'unknown');
+    assert.equal(board.resources.unsettled, 2);
+    assert.equal(env.workers.length, 1);
   } finally { await service.close(); }
 });

@@ -128,7 +128,7 @@ test('v7 migration keeps old Run settings unknown and preserves history', () => 
   const p = store.createProject('old', repo), t = store.createTask(p.id, 'old', 'old');
   const r = store.startRun(t.id, 'fixture', 'fixture'); store.endRun(r.id, { code: 0 });
   store.sendMessage(t.id, 'keep', r.id);
-  store.db.exec('ALTER TABLE runs DROP COLUMN execution_json; ALTER TABLE runs DROP COLUMN model_settings_json; PRAGMA user_version=7;'); store.close();
+  store.db.exec('DROP TABLE capability_changes; DROP TABLE peer_deliveries; ALTER TABLE runs DROP COLUMN execution_json; ALTER TABLE runs DROP COLUMN model_settings_json; PRAGMA user_version=7;'); store.close();
   store = openStore(path);
   try { assert.equal(store.run(r.id).modelSettings, null); assert.equal(store.readMessages(t.id).messages[0].body, 'keep'); }
   finally { store.close(); }

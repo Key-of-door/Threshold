@@ -51,6 +51,8 @@ file does not automatically sign in. Pi still owns authentication and tool calls
 
 ## Selection and observation
 
+The development checkout also supports attaching and detaching a selected MCP JSON file in an idle interactive Run. Use the attached CLI command `/cap attach mcp ABSOLUTE_PATH` or the TUI Run inspector. The worker uses Pi's session-local server registration; removing a configuration closes its transports and withdraws its tool names from direct calls, codemode and search. See [live capability controls](user-guide.md#change-skills-and-mcp-during-an-interactive-run).
+
 - Only the explicitly selected files are read. Neither `~/.pi/agent/mcp.json` nor
   workspace `.pi/mcp.json` is automatically merged, even for same-name servers.
 - Up to 16 files, 128 KiB per file, and 64 servers can be selected. JSON with a

@@ -1,21 +1,22 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, openSync, closeSync, readFileSync, writeFileSync, unlinkSync, realpathSync } from 'node:fs';
-import { resolve, join } from 'node:path';
+import { resolve, join, isAbsolute } from 'node:path';
 import { openStore } from './store.mjs';
 import { git, observeGit, worktreePath } from './git.mjs';
 import { startPi } from './pi.mjs';
-import { selectCapabilities } from './capabilities.mjs';
+import { selectCapabilities, changeCapability } from './capabilities.mjs';
 import { liveActivity } from './run-live.mjs';
 import { checkModel, modelChoices } from './pi-config.mjs';
 import { runtimeError } from './runtime-error.mjs';
 import { runSettings, validateModelSettings, observedModelSettings } from './run-settings.mjs';
 import { executionSettings, defaultTurnTimeoutSeconds } from './execution.mjs';
+import { peerWake } from './peer-wake.mjs';
 
 const problem = (status, message) => Object.assign(new Error(message), { status });
 function requestEnd(job, source) {
   if (job.stopReason) return;
-  const idle = job.interactive && job.ready && job.phase === 'waiting for input' && !job.inputPending && !(job.queued > 0);
+  const idle = job.interactive && job.ready && job.phase === 'waiting for input' && !job.inputPending && !job.awaitingStart && !(job.queued > 0);
   job.stopReason = `${source}${idle ? '_idle' : ''}`;
   job.cancelled = true; job.ready = false; job.phase = 'stopping'; job.endRequested();
 }
@@ -51,9 +52,53 @@ async function body(req) {
   } catch { throw problem(400, 'Expected a JSON object'); }
 }
 
+async function updateCapabilities(store, runId, job, action, kind, selectedPath) {
+  if (!['attach','detach'].includes(action) || !['skill','mcp'].includes(kind)) throw problem(400, 'Choose attach/detach and skill/mcp');
+  text(selectedPath, 'path', 4096);
+  if (!isAbsolute(selectedPath)) throw problem(400, 'An absolute local file path is required');
+  if (!job?.interactive || !job.ready || job.phase !== 'waiting for input' || job.cancelled || job.stopping || job.inputPending ||
+    job.awaitingStart || job.queued || job.capChanging || job.capUnconfirmed) throw problem(409, 'Capability changes require an idle interactive Run with confirmed state');
+  let change;
+  try { change = changeCapability(job.capabilities, action, kind, selectedPath); }
+  catch {
+    const attempt = store.beginCapabilityChange(runId, action, kind, selectedPath);
+    store.finishCapabilityChange(attempt, 'failed');
+    throw problem(400, 'Invalid capability selection; check the absolute path, contents, namespace and selected file hashes');
+  }
+  if (!change.changed) return { ...store.run(runId), changed: false };
+  const attempt = store.beginCapabilityChange(runId, action, kind, change.file.path);
+  job.capChanging = true; job.nextCaps = change.selection;
+  try {
+    const result = await job.worker.changeCapability({ action, kind, file: change.file });
+    if (result?.status === 'failed') {
+      store.finishCapabilityChange(attempt, 'failed');
+      throw problem(422, 'Worker could not apply the selection; check skill names or MCP configuration and connectivity');
+    }
+    if (result?.status !== 'applied') throw new Error('Worker result unconfirmed');
+    store.finishCapabilityChange(attempt, 'applied', change.selection);
+    job.capabilities = change.selection;
+    job.capModified = true;
+    job.observation.availableSkills = result.skills;
+    job.live.add('notice', { text: `${kind} ${action} applied: ${change.file.path}. Effective on the next turn.` });
+    return { ...store.run(runId), changed: true };
+  } catch (error) {
+    if (error.status === 422) throw error;
+    job.capUnconfirmed = true;
+    job.observation.capabilityState = 'unconfirmed';
+    job.live.add('error', { text: 'Capability change unconfirmed. Inspect the Run before stopping it.' });
+    throw problem(502, 'Capability change unconfirmed. Further prompts are paused; inspect the Run and stop it before starting fresh.');
+  } finally {
+    job.capChanging = false; job.nextCaps = undefined;
+    const selected = new Set(job.capabilities.mcp.flatMap(f => f.servers.map(s => s.name)));
+    for (const name of Object.keys(job.observation.mcp ?? {})) {
+      if (!selected.has(name)) delete job.observation.mcp[name];
+    }
+    job.peer?.schedule();
+  }
+}
+
 // Single local service, explicit routes, one DB writer. No generic operation dispatcher.
-export async function startService({ home, agentDir, port = 8765, workerFactory = startPi, maxParallelRuns = 3, maxRuns = 100 }) {
-  for (const n of [maxParallelRuns, maxRuns]) if (!Number.isSafeInteger(n) || n < 1) throw new Error('Run limits must be positive integers');
+export async function startService({ home, agentDir, port = 8765, workerFactory = startPi }) {
   home = resolve(home); agentDir = resolve(agentDir);
   mkdirSync(home, { recursive: true });
   const lockPath = join(home, 'server.lock');
@@ -82,17 +127,27 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
       const path = workspace ?? state.project.repo_path;
       return { ...state, currentGit: { ...observeGit(path), workspace_path: path }, controlled: store.controlledState(taskId) };
     };
-    const resources = () => ({ scope: 'all Runs in this service home, including history', maxParallelRuns, maxRuns, defaultTurnTimeoutSeconds,
-      unsettled: store.unsettledRuns().length, started: store.runCount(), remainingStarts: Math.max(0, maxRuns - store.runCount()) });
+    const runCounts = () => ({ unsettled: store.unsettledRunCount(), started: store.runCount() });
+    const resources = () => ({ ...runCounts(), scope: 'all Runs in this service home, including history', defaultTurnTimeoutSeconds,
+      // Legacy JSON fields: null indicates that no limit applies.
+      maxParallelRuns: null, maxRuns: null, remainingStarts: null });
     const board = projectId => ({ ...store.board(projectId), resources: resources() });
     const sameProjectTask = (run, taskId) => {
       if (store.task(taskId).project_id !== store.task(run.task_id).project_id) throw problem(403, 'Task belongs to another Project');
       return taskId;
     };
-    async function launch(taskId, provider, model, objective, skills, extensions, workspace, startedBy = null, interactive = false, settings, turnTimeoutSeconds, mcp) {
+    function sendMessage(taskId, data, run) {
+      const saved = store.sendMessage(taskId, text(data.body, 'body', 6000), run?.id, data.targetRunId, data.replyToMessageId);
+      if (saved.target_run_id) jobs.get(saved.target_run_id)?.peer?.schedule();
+      return saved;
+    }
+    async function launch(taskId, provider, model, objective, skills, extensions, workspace, startedBy = null, interactive = false, settings, turnTimeoutSeconds, mcp, wakeOnPeer = false) {
       if (typeof interactive !== 'boolean') throw problem(400, 'interactive must be a boolean');
+      if (typeof wakeOnPeer !== 'boolean' || (wakeOnPeer && (!interactive || startedBy)))
+        throw problem(400, 'wakeOnPeer requires a client-started interactive Run');
       let requested, execution;
       try { requested = runSettings(settings); execution = executionSettings(interactive, turnTimeoutSeconds); } catch (error) { throw problem(400, error.message); }
+      if (wakeOnPeer) execution.wakeOnPeer = true;
       const project = store.project(store.task(taskId).project_id);
       if (project.archived_at) throw problem(409, `Project is archived. Run threshold project restore ${project.id} before starting new work.`);
       // A selected Pi extension may register its own provider/auth at startup.
@@ -101,20 +156,17 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
         try { validateModelSettings(await checkModel(agentDir, provider, model), requested, join(agentDir, 'models.json')); }
         catch (error) { throw problem(400, error.message); }
       }
-      // Resource checks and insertion below stay synchronous after model preflight.
+      // Worktree checks and insertion below stay synchronous after model preflight.
       const state = store.context(taskId);
       let repo;
       try { repo = worktreePath(state.project.repo_path, workspace); }
       catch { throw problem(400, 'Workspace must be a worktree root of the Project Git repository'); }
-      const unsettled = store.unsettledRuns();
-      if (unsettled.some(run => run.workspace_path === repo))
+      if (store.worktreeOccupied(repo))
         throw problem(409, 'A worker is active or its exit is unknown in this worktree; inspect it or use another worktree');
-      if (unsettled.length >= maxParallelRuns) throw problem(429, 'Parallel Run limit reached (including unknown exits); no Run started');
-      if (store.runCount() >= maxRuns) throw problem(429, 'Cumulative Run limit reached for this service home; no Run started');
       let capabilities;
       try { capabilities = selectCapabilities(skills, extensions, mcp); }
       catch { throw problem(400, 'Invalid capability selection: use existing absolute local skill/extension/MCP file paths; MCP files require valid mcpServers entries with unique server names'); }
-      // No await between resource checks and the durable insert; all launch routes share this path.
+      // All launch routes reserve the worktree with this durable insert.
       const run = store.startRun(taskId, provider, model, objective, capabilities, repo, startedBy, requested, execution);
       const token = randomBytes(32).toString('hex');
       let endRequested;
@@ -122,14 +174,21 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
       const job = { active: true, repo, worker: null, done: null, interactive, ready: false, phase: 'starting',
         endRequested, live: liveActivity(), inputPending: false,
         observation: { source: 'runtime_events_in_memory', toolCalls: 0, toolNames: [], checkpointRead: null, agentEnd: false } };
+      job.capabilities = capabilities;
+      if (wakeOnPeer) job.peer = peerWake(store, run.id, job);
       jobs.set(run.id, job); tokens.set(token, run);
       job.done = (async () => {
         let error, settingsFailed = false, settingsFailure, stage = 'runtime startup', exit = { code: null };
         try {
-          job.worker = workerFactory({ cwd: job.repo, agentDir, provider, model, capabilities, modelSettings: requested,
+          job.worker = workerFactory({ cwd: job.repo, agentDir, provider, model, capabilities, interactive, modelSettings: requested,
             env: { THRESHOLD_SERVICE_URL: url, THRESHOLD_RUN_TOKEN: token },
             onEvent(event) {
-              if (event.type === 'threshold_mcp' && capabilities.mcp.some(file => file.servers.some(server => server.name === event.name))
+              if (event.type === 'threshold_capabilities_reset' && (job.capModified || job.capChanging)) {
+                job.capUnconfirmed = true;
+                job.observation.capabilityState = 'unconfirmed';
+                job.live.add('error', { text: 'Pi replaced its extension runtime; live capability state is unconfirmed. Inspect before stopping this worker.' });
+              }
+              if (event.type === 'threshold_mcp' && (job.nextCaps ?? job.capabilities).mcp.some(file => file.servers.some(server => server.name === event.name))
                 && ['selected', 'disabled', 'connecting', 'initialized', 'tools_discovered', 'connection_error', 'disconnected', 'closed'].includes(event.state)) {
                 job.observation.mcp ??= Object.create(null);
                 job.observation.mcp[event.name] = { state: event.state,
@@ -140,14 +199,20 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
               const cleanupAbort = event.type === 'message_end' && event.message?.stopReason === 'aborted' && (job.cancelled || job.stopping);
               // Retain any public partial reply, but do not render our own cleanup as a new model failure.
               job.live.observe(cleanupAbort ? { ...event, message: { ...event.message, stopReason: undefined } } : event);
-              if (event.type === 'agent_start' && !job.cancelled) job.phase = 'working';
+              if (event.type === 'agent_start' && !job.cancelled) { job.awaitingStart = false; job.phase = 'working'; }
               if (event.type === 'agent_settled' && !job.cancelled) {
+                job.awaitingStart = false;
                 if (event.aborted && !job.stopping)
                   error ??= 'Pi reported model turn aborted; inspect project state before continuing';
                 job.phase = interactive ? 'waiting for input' : 'settled';
                 if (!interactive) job.ready = false;
+                if (event.aborted) job.peer?.pause();
+                job.peer?.schedule();
               }
-              if (event.type === 'queue_update') job.queued = (event.steering?.length ?? 0) + (event.followUp?.length ?? 0);
+              if (event.type === 'queue_update') {
+                job.queued = (event.steering?.length ?? 0) + (event.followUp?.length ?? 0);
+                job.peer?.schedule();
+              }
               if (event.type === 'tool_execution_start') {
                 job.observation.toolCalls++;
                 if (!job.observation.toolNames.includes(event.toolName) && job.observation.toolNames.length < 32)
@@ -157,8 +222,10 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
                 job.observation.checkpointRead = event.result?.details?.checkpoint?.id ?? null;
               if (event.type === 'agent_end') job.observation.agentEnd = true;
               if (event.type === 'message_end' && ['error', 'aborted'].includes(event.message?.stopReason)
-                && !cleanupAbort)
+                && !cleanupAbort) {
+                job.peer?.pause();
                 error ??= `Pi reported model turn ${event.message.stopReason}: ${runtimeError(event.message.errorMessage)}; inspect project state before continuing`;
+              }
             } });
           const native = await job.worker.request('get_state');
           if (!native?.sessionId) throw new Error('Pi did not return a sessionId');
@@ -192,7 +259,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             + 'Do not push. Ordinary work needs no deployment decision. If you cannot finish the objective, record the remaining work honestly before ending.'
             + (interactive ? ' This is an interactive Run. After each useful increment, save a meaningful checkpoint and reply to the user. You may ask questions and wait for another input. Conversation is temporary and is not a Human Decision; use the existing controlled-operation route.' : ''), (execution.turnTimeoutSeconds ?? 0) * 1000);
           if (interactive && !shuttingDown && !job.cancelled) {
-            // Settled is idle, not an exit. The worker and its resource slot remain held.
+            // An idle interactive worker still holds its worktree.
             await Promise.race([end, job.worker.closed ?? new Promise(() => {})]);
           }
         } catch (caught) {
@@ -204,6 +271,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           job.ready = false; job.stopping = true;
           if (job.worker) {
             exit = await job.worker.stop();
+            await job.peer?.draining();
             if (exit.forced || exit.partialFrame || exit.code !== 0) error ??= 'Pi exit was abnormal; descendant/effect state is not established';
           }
           if (job.stopReason && !job.stopReason.endsWith('_idle') && job.stopReason !== 'timeout')
@@ -259,7 +327,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             const taskId = sameProjectTask(run, text(data.taskId, 'taskId'));
             return reply(202, await launch(taskId, data.provider === undefined ? run.provider : text(data.provider, 'provider', 100),
               data.model === undefined ? run.model : text(data.model, 'model', 200),
-              text(data.objective, 'objective', 6000), data.skills, data.extensions, text(data.workspacePath, 'workspacePath'), run.id, false, data.modelSettings, data.turnTimeoutSeconds, data.mcp));
+              text(data.objective, 'objective', 6000), data.skills, data.extensions, text(data.workspacePath, 'workspacePath'), run.id, false, data.modelSettings, data.turnTimeoutSeconds, data.mcp, data.wakeOnPeer));
           }
           const projectRun = path.match(/^\/agent\/project\/runs\/([^/]+)$/);
           if (method === 'GET' && projectRun) {
@@ -271,8 +339,9 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           if (path === '/agent/messages' && method === 'GET') return reply(200, readMessages(run.task_id));
           if (path === '/agent/messages' && method === 'POST') {
             const data = await body(req);
-            const taskId = data.taskId === undefined ? run.task_id : sameProjectTask(run, text(data.taskId, 'taskId', 36));
-            return reply(201, store.sendMessage(taskId, text(data.body, 'body', 6000), run.id));
+            const recipient = data.targetRunId === undefined ? null : store.run(text(data.targetRunId, 'targetRunId', 36));
+            const taskId = sameProjectTask(run, data.taskId === undefined ? recipient?.task_id ?? run.task_id : text(data.taskId, 'taskId', 36));
+            return reply(201, sendMessage(taskId, data, run));
           }
           if (method === 'POST' && path === '/agent/checkpoints') {
             const data = await body(req);
@@ -295,7 +364,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
         if (method === 'GET' && path === '/status') {
           const includeArchived = requestUrl.searchParams.get('includeArchived');
           if (includeArchived !== null && !['true', 'false'].includes(includeArchived)) throw problem(400, 'includeArchived must be true or false');
-          return reply(200, store.statusIndex(includeArchived === 'true'));
+          return reply(200, { ...store.statusIndex(includeArchived === 'true'), runCounts: runCounts() });
         }
         if (method === 'GET' && path === '/models') {
           try { return reply(200, await modelChoices(agentDir)); }
@@ -334,7 +403,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           const run = tokens.get(req.headers.authorization?.replace(/^Bearer /, ''));
           if (run) sameProjectTask(run, taskRoute[1]);
           if (method === 'GET') return reply(200, readMessages(taskRoute[1]));
-          if (method === 'POST') return reply(201, store.sendMessage(taskRoute[1], text((await body(req)).body, 'body', 6000), run?.id));
+          if (method === 'POST') return reply(201, sendMessage(taskRoute[1], await body(req), run));
         }
         if (taskRoute?.[2] === '/status' && method === 'POST') {
           const data = await body(req);
@@ -348,13 +417,24 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           const run = tokens.get(req.headers.authorization?.replace(/^Bearer /, ''));
           if (run) sameProjectTask(run, taskRoute[1]);
           return reply(202, await launch(taskRoute[1], text(data.provider, 'provider', 100), text(data.model, 'model', 200),
-            data.objective === undefined ? null : text(data.objective, 'objective', 6000), data.skills, data.extensions, data.workspacePath, run?.id, data.interactive, data.modelSettings, data.turnTimeoutSeconds, data.mcp));
+            data.objective === undefined ? null : text(data.objective, 'objective', 6000), data.skills, data.extensions, data.workspacePath, run?.id, data.interactive, data.modelSettings, data.turnTimeoutSeconds, data.mcp, data.wakeOnPeer));
         }
-        const runRoute = path.match(/^\/runs\/([^/]+)(\/(?:stop|live|input|recover))?$/);
+        const runRoute = path.match(/^\/runs\/([^/]+)(\/(?:stop|live|input|recover|capabilities))?$/);
         if (runRoute) {
           const run = store.run(runRoute[1]), job = jobs.get(runRoute[1]);
           if (!run) throw problem(404, 'Run not found');
-          if (method === 'GET' && !runRoute[2]) return reply(200, { ...run, runtimeObservation: job?.observation });
+          if (runRoute[2] === '/capabilities') {
+            if (method === 'GET') return reply(200, { capabilities: run.capabilities, changes: store.capabilityHistory(run.id) });
+            if (method === 'POST') {
+              if (req.headers.authorization !== `Bearer ${humanKey}`) throw problem(403, 'Local operator credential required');
+              const { action, kind, path: selectedPath } = await body(req);
+              return reply(200, await updateCapabilities(store, run.id, job, action, kind, selectedPath));
+            }
+          }
+          if (method === 'GET' && !runRoute[2]) {
+            const changes = store.capabilityHistory(run.id);
+            return reply(200, { ...run, ...(changes.length ? { capabilityChanges: changes } : {}), runtimeObservation: job?.observation });
+          }
           if (method === 'GET' && runRoute[2] === '/live') {
             const after = pageNumber(requestUrl.searchParams.get('after'), 0, 0, Number.MAX_SAFE_INTEGER);
             const task = store.task(run.task_id);
@@ -367,19 +447,23 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             const message = text((await body(req)).message, 'message', 6000);
             if (!job?.active || job.cancelled) throw problem(409, 'Run is no longer accepting input. No new Run was created.');
             if (!job.ready) throw problem(409, 'Run is still starting; wait for runtime readiness.');
+            if (job.capChanging || job.capUnconfirmed) throw problem(409, 'Capability change pending or unconfirmed; inspect this Run');
             if (job.inputPending || (job.queued ?? 0) >= 16) throw problem(409, 'Run input is busy or its queue is full; wait before sending more.');
             job.inputPending = true;
+            if (job.interactive && job.phase === 'waiting for input') job.awaitingStart = true;
             job.live.add('input', { text: message });
             try {
               // Pi chooses idle prompt vs streaming steering at its own execution boundary.
               // This is an ordinary local client input, never a Human Decision.
-              await job.worker.request('prompt', { message, streamingBehavior: 'steer' });
+              const ack = await job.worker.request('prompt', { message, streamingBehavior: 'steer' });
+              if (ack?.disposition === 'handled') job.awaitingStart = false;
+              if (!tokens.has(req.headers.authorization?.replace(/^Bearer /, ''))) job.peer?.clientAccepted();
               job.live.add('notice', { text: 'Input accepted by Pi; acceptance does not establish processing.' });
               return reply(202, { accepted: true, processed: false, runId: run.id });
             } catch {
               job.live.add('error', { text: 'Input delivery is unconfirmed. Inspect live activity before resending.' });
               throw problem(502, 'Input delivery is unconfirmed; inspect live activity before resending.');
-            } finally { job.inputPending = false; }
+            } finally { job.inputPending = false; job.peer?.schedule(); }
           }
           if (method === 'POST' && runRoute[2] === '/recover') {
             const data = await body(req);

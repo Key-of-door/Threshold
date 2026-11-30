@@ -114,7 +114,10 @@ test('pipes/JSON never prompt for secrets or infer missing Run arguments', async
 test('background start returns, reuses a live instance, stops cleanly and preserves the DB across restart', async () => {
   const dir = temp(), home = join(dir, 'home'), agent = join(dir, 'pi'); mkdirSync(agent);
   try {
-    const first = JSON.parse((await invoke(home, 'service', 'start', '--port', '0', '--agent-dir', agent, '--json')).stdout);
+    const startup = await invoke(home, 'service', 'start', '--port', '0', '--agent-dir', agent, '--max-parallel-runs', '1', '--max-runs', '1', '--json');
+    assert.match(startup.stderr, /--max-parallel-runs is obsolete/);
+    assert.match(startup.stderr, /--max-runs is obsolete/);
+    const first = JSON.parse(startup.stdout);
     assert.equal(first.state, 'running');
     const second = JSON.parse((await invoke(home, 'service', 'start', '--json')).stdout);
     assert.equal(second.pid, first.pid); assert.equal(second.alreadyRunning, true);

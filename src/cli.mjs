@@ -25,7 +25,7 @@ async function main() {
     ({ values: args, positionals: commands } = parseArgs({ allowPositionals: true, options: {
       ...Object.fromEntries(['home', 'agent-dir', 'port', 'name', 'repo', 'project', 'title', 'instructions', 'instructions-file', 'task', 'provider', 'model', 'run', 'target', 'value', 'objective', 'status', 'note', 'body', 'body-file', 'after', 'limit', 'workspace', 'max-parallel-runs', 'max-runs', 'thinking', 'context-window', 'max-output-tokens', 'turn-timeout'].map(key => [key, { type: 'string' }])),
       skill: { type: 'string', multiple: true }, extension: { type: 'string', multiple: true }, mcp: { type: 'string', multiple: true },
-      ...Object.fromEntries(['summary', 'json', 'all', 'include-archived', 'help', 'version', 'ascii', 'no-color', 'no-mouse', 'attach', 'confirm-reusable', 'init-git'].map(key => [key, { type: 'boolean' }])) } }));
+      ...Object.fromEntries(['summary', 'json', 'all', 'include-archived', 'help', 'version', 'ascii', 'no-color', 'no-mouse', 'attach', 'wake-on-peer', 'confirm-reusable', 'init-git'].map(key => [key, { type: 'boolean' }])) } }));
   } catch (error) { report(`${error.message}\nRun threshold --help.`); return 1; }
   if (args.version) { console.log(`threshold ${JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version}`); return 0; }
   const runPosition = commands[0] === 'run' && ['stop', 'attach', 'recover'].includes(commands[1]) && commands.length === 3 ? commands.pop() : undefined;
@@ -138,6 +138,12 @@ async function main() {
   }
   try {
     if (args.json && args.summary) throw new Error('Choose --json or --summary, not both.');
+    if (command === 'serve' || command === 'service start') {
+      for (const key of ['max-parallel-runs', 'max-runs']) {
+        if (args[key] !== undefined) console.error(`--${key} is obsolete and will be ignored.`);
+      }
+    }
+    if (args['wake-on-peer'] && (command !== 'run' || !args.attach)) throw new Error('--wake-on-peer requires threshold run --attach.');
     if (args.attach && command !== 'run') throw new Error('--attach is a Run startup option. To connect later: threshold run attach ID.');
     if (args['include-archived'] && command !== 'status') throw new Error('--include-archived is a status option. Use threshold status --all --include-archived.');
     const attach = async id => {
@@ -164,7 +170,7 @@ async function main() {
       console.log(`\nNext: threshold service start${agentDir() !== join(homedir(), '.pi', 'agent') ? ` --agent-dir "${agentDir()}"` : ''}${args.home ? ` --home "${home}"` : ''}`);
     } else if (command === 'service start') {
       const forwarded = ['--home', home];
-      for (const key of ['agent-dir', 'port', 'max-parallel-runs', 'max-runs']) if (args[key] !== undefined) forwarded.push(`--${key}`, args[key]);
+      for (const key of ['agent-dir', 'port']) if (args[key] !== undefined) forwarded.push(`--${key}`, args[key]);
       const state = await startBackground(fileURLToPath(import.meta.url), forwarded, home);
       print(state);
     } else if (command === 'service status') {
@@ -174,8 +180,7 @@ async function main() {
       const port = Number(args.port ?? 8765);
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid --port: use 0 through 65535.');
       const { startService } = await import('./service.mjs');
-      const service = await startService({ home, port, agentDir: args['agent-dir'] ?? join(homedir(), '.pi', 'agent'),
-        maxParallelRuns: Number(args['max-parallel-runs'] ?? 3), maxRuns: Number(args['max-runs'] ?? 100) });
+      const service = await startService({ home, port, agentDir: args['agent-dir'] ?? join(homedir(), '.pi', 'agent') });
       print({ listening: service.url, home });
       if (process.connected) process.send({ ready: { url: service.url, agentDir: service.agentDir, pid: process.pid } }, () => {});
       for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { service.close().catch(() => { process.exitCode = 1; }); });
@@ -262,8 +267,12 @@ async function main() {
       const task = required('task'), provider = required('provider'), model = required('model');
       const run = await call(`/tasks/${await entity('task', task)}/runs`, { provider, model, objective: args.objective,
         modelSettings, turnTimeoutSeconds,
-        interactive: Boolean(args.attach), workspacePath: args.workspace && resolve(args.workspace), skills: args.skill?.map(path => resolve(path)), extensions: args.extension?.map(path => resolve(path)), mcp: args.mcp?.map(path => resolve(path)) });
+        interactive: Boolean(args.attach), wakeOnPeer: args['wake-on-peer'], workspacePath: args.workspace && resolve(args.workspace), skills: args.skill?.map(path => resolve(path)), extensions: args.extension?.map(path => resolve(path)), mcp: args.mcp?.map(path => resolve(path)) });
       if (args.attach) await attach(run.id); else print(run);
+    } else if (command === 'capability attach' || command === 'capability detach') {
+      const files = [...(args.skill ?? []).map(path => ({ kind: 'skill', path })), ...(args.mcp ?? []).map(path => ({kind: 'mcp', path}))];
+      if (files.length !== 1 || args.extension || !isAbsolute(files[0].path)) throw new Error('Specify one absolute --skill or --mcp path.');
+      print(await call(`/runs/${await entity('run', required('run'))}/capabilities`, { action: command.split(' ')[1], ...files[0] }, true));
     } else if (command === 'run attach') {
       if (runPosition && args.run) throw new Error('Specify the Run once: run attach ID or run attach --run ID.');
       await attach(await entity('run', runPosition ?? required('run')));

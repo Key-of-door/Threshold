@@ -62,8 +62,11 @@ test('client classifies ambiguous POST outcomes; fresh configuration is Run-loca
   d.skills = './one\n./two'; d.extensions = './extension.ts';
   const a = runPayload(d, dir); assert.equal(a.interactive, true); assert.equal(a.turnTimeoutSeconds, undefined);
   assert.deepEqual(a.skills, [resolve(dir, 'one'), resolve(dir, 'two')]);
+  assert.equal(a.wakeOnPeer, undefined);
+  d.wakeOnPeer = true; assert.equal(runPayload(d, dir).wakeOnPeer, true);
   assert.equal(runDraft({ repo_path: dir }).skills, '');
   d.mode = 'background'; assert.equal(runPayload(d, dir).turnTimeoutSeconds, 1800);
+  assert.equal(runPayload(d, dir).wakeOnPeer, undefined);
   d.turnTimeoutSeconds = '-1'; assert.throws(() => runPayload(d, dir), /integer/);
   d.mode = 'interactive'; d.contextWindow = '1e6'; assert.throws(() => runPayload(d, dir), /integer/);
 });
@@ -151,7 +154,7 @@ test('Board return preserves a nonzero reading position across pending frames an
   const terminal = new Terminal(); terminal.columns = 100; terminal.rows = 30;
   const project = { id: 'project-a', name: 'Project A', repo_path: 'E:\\fixture-a' };
   const other = { id: 'project-b', name: 'Project B', repo_path: 'E:\\fixture-b' };
-  const resources = { unsettled: 0, maxParallelRuns: 3, started: 0, maxRuns: 100, remainingStarts: 100, defaultTurnTimeoutSeconds: 1800 };
+  const resources = { unsettled: 0, maxParallelRuns: null, started: 105, maxRuns: null, remainingStarts: null, defaultTurnTimeoutSeconds: 1800 };
   const tasks = Array.from({ length: 40 }, (_, i) => ({ id: `task-${i}`, title: `A work ${i}`, status: 'in_progress', messageInbox: { count: 0 }, unsettledRuns: [] }));
   const board = { project, resources, tasks };
   let boardRead, release;
@@ -167,7 +170,9 @@ test('Board return preserves a nonzero reading position across pending frames an
   const frame = () => renderLayoutFrame(root, terminal.columns, terminal.rows, () => {});
   app.index = { projects: [project, other] };
   try {
-    await app.openBoard(project.id); frame(); app.scroll.scrollTo(50); frame();
+    await app.openBoard(project.id);
+    assert.ok(frame().lines.some(line => line.includes('105 historical starts')));
+    app.scroll.scrollTo(50); frame();
     app.doc.selected = 'task:task-20';
     await app.openTask('task-20'); frame();
     boardRead = new Promise(resolve => { release = resolve; });

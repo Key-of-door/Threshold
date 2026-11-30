@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 // A Pi process client, not a cross-runtime abstraction. No project state lives here.
-export function startPi({ cwd, agentDir, provider, model, env, modelSettings = {}, capabilities = { skills: [], extensions: [] }, onEvent = () => {}, spawnProcess = spawn }) {
+export function startPi({ cwd, agentDir, provider, model, env, interactive = false, modelSettings = {}, capabilities = { skills: [], extensions: [] }, onEvent = () => {}, spawnProcess = spawn }) {
   // Resolve the installed package; npm may hoist it above Threshold's directory.
   const cli = fileURLToPath(new URL('./bundle/cli.js', import.meta.resolve('@earendil-works/pi-coding-agent')));
   const extension = fileURLToPath(new URL('./extension.ts', import.meta.url));
@@ -11,11 +11,12 @@ export function startPi({ cwd, agentDir, provider, model, env, modelSettings = {
     '--no-skills', '--no-context-files', '--no-prompt-templates', '--no-themes', '--no-approve',
     ...capabilities.skills.flatMap(file => ['--skill', file.path]),
     ...capabilities.extensions.flatMap(file => ['--extension', file.path]),
-    ...((capabilities.mcp?.length ?? 0) ? ['--extension', 'builtin:codemode', '--extension', 'builtin:tool-search',
+    ...((interactive || capabilities.mcp?.length) ? ['--extension', 'builtin:codemode', '--extension', 'builtin:tool-search',
       '--extension', fileURLToPath(new URL('./mcp-extension.ts', import.meta.url))] : []),
     '--extension', extension, '--provider', provider, '--model', model, '--thinking', modelSettings.thinking ?? 'low',
-    '--no-session'], { cwd, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+    '--no-session'], { cwd, shell: false, windowsHide: true, stdio: interactive ? ['pipe', 'pipe', 'pipe', 'ipc'] : ['pipe', 'pipe', 'pipe'],
     env: { ...process.env, ...env, PI_CODING_AGENT_DIR: agentDir, THRESHOLD_MODEL_SETTINGS: JSON.stringify(modelSettings),
+      THRESHOLD_LIVE_CAPABILITIES: interactive ? JSON.stringify(capabilities.skills) : '',
       THRESHOLD_MCP_SELECTION: JSON.stringify((capabilities.mcp ?? []).map(({ path, sha256 }) => ({ path, sha256 }))) } });
   const bus = new EventEmitter(), pending = new Map();
   let buffer = '', sequence = 0, requestId = 0, closed = false, lastError, forced = false;
@@ -24,6 +25,12 @@ export function startPi({ cwd, agentDir, provider, model, env, modelSettings = {
     for (const p of pending.values()) p.reject(error);
     pending.clear(); bus.emit('failed', error);
   };
+  child.on('message', event => {
+    if (event?.type === 'threshold_capabilities_reset') { onEvent({ type: event.type }); return; }
+    if (event?.type !== 'threshold_capabilities_result') return;
+    const p = pending.get(event.id);
+    if (p) { pending.delete(event.id); p.resolve(event.result); }
+  });
   child.on('error', fail); child.stdin.on('error', fail);
   child.stdout.setEncoding('utf8');
   // Drain stderr without copying diagnostic output into durable project history.
@@ -68,6 +75,17 @@ export function startPi({ cwd, agentDir, provider, model, env, modelSettings = {
   let stopping;
   return {
     pid: child.pid, request, closed: done,
+    changeCapability(change) {
+      if (!child.connected) return Promise.reject(new Error('Capability control channel unavailable'));
+      const id = 'cap-' + ++requestId;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { pending.delete(id); reject(new Error('Capability change unconfirmed')); }, 45000);
+        pending.set(id, { resolve: v => { clearTimeout(timer); resolve(v); }, reject: e => { clearTimeout(timer); reject(e); } });
+        child.send({ type: 'threshold_capabilities', id, change }, error => {
+          if (error && pending.has(id)) { pending.get(id).reject(error); pending.delete(id); }
+        });
+      });
+    },
     async turn(message, timeout = 0) {
       const cursor = sequence;
       let clean;

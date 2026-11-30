@@ -161,6 +161,14 @@ MCP configurations are selected per Run, with the same path input in CLI and TUI
 Enter sends a message; `/detach` leaves the view while the worker continues. Use
 `threshold run stop RUN_ID` when you want to end that worker.
 
+In the development checkout, `threshold run --attach --wake-on-peer` also lets a background reviewer
+address its findings to that Run. The receiver can verify them in its own worktree as soon as it is idle.
+See [peer wake and delivery states](docs/user-guide.md#wake-an-idle-run-with-a-peers-evidence).
+
+In the same development checkout, an idle interactive Run accepts `/cap attach skill ABSOLUTE_PATH` and
+`/cap attach mcp ABSOLUTE_PATH` directly in the attached CLI. Use `/cap detach` to withdraw a selection.
+The same controls are in the TUI Run inspector. [Change capabilities during a Run](docs/user-guide.md#change-skills-and-mcp-during-an-interactive-run).
+
 `threshold service status` inspects the service. `threshold serve` remains available for foreground
 diagnostics; only that mode needs a separate terminal for client commands.
 Default data location is stable when you change directories: Windows `%LOCALAPPDATA%/Threshold`,
@@ -213,10 +221,10 @@ remain the handoff path. See [interactive Runs](docs/user-guide.md#interactive-r
 Background Runs default to a **30-minute** turn deadline. Set `--turn-timeout SECONDS` on a new background Run; `0` disables the deadline. It covers the initial autonomous model/tool loop and does not add a finalization turn.
 Interactive Runs have no fixed conversation lifetime and reject `--turn-timeout`.
 Run detail records the execution policy; a deadline does not guarantee a checkpoint was saved.
-Default service limits are **3 unsettled Runs** and
-**100 historical starts per data directory**. These are startup limits, not token or spending budgets.
-An interactive worker waiting for input still occupies its slot and worktree.
-`threshold service start --help` explains the configuration. The same managed worktree cannot have two unsettled workers.
+Runs can work concurrently across distinct worktrees with no service-wide concurrency limit.
+Each worker holds its worktree until exit, including while waiting for input.
+`threshold status --all` and the Project Board show unsettled Runs and lifetime starts across this service home.
+The historical count survives restarts and has no upper limit.
 
 ## Come back later
 
@@ -238,7 +246,7 @@ To interrupt **one worker**: `threshold run stop RUN_ID`.
 To stop the **service and its workers**: `threshold service stop`.
 Bare `threshold stop` takes no action and explains the choice. Project data is retained.
 
-After an unclean restart, an `unknown` Run still holds its slot/worktree. Once you independently confirm
+After an unclean restart, an `unknown` Run still holds its worktree. Once you independently confirm
 the old worker is gone and the workspace is reusable, use [explicit workspace recovery](docs/user-guide.md#recover-an-unknown-runs-workspace).
 The old Run outcome remains unknown.
 

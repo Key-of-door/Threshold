@@ -1,6 +1,6 @@
 // Observe transport facts, not Pi's private connection state. "initialized" and
 // "tools_discovered" are timestamped observations, never a health guarantee.
-export function observeMcpTransport(transport, emit, shuttingDown = () => false) {
+export function observeMcpTransport(transport, emit, shuttingDown = () => false, released = () => {}) {
   const pending = new Map(), tools = new Set();
   let failed = false;
   const error = () => { failed = true; emit('connection_error', tools.size); };
@@ -20,7 +20,7 @@ export function observeMcpTransport(transport, emit, shuttingDown = () => false)
     }
   });
   transport.onError(error);
-  transport.onClose(() => { pending.clear(); emit(shuttingDown() ? 'closed' : failed ? 'connection_error' : 'disconnected', tools.size); });
+  transport.onClose(() => { pending.clear(); released(); emit(shuttingDown() ? 'closed' : failed ? 'connection_error' : 'disconnected', tools.size); });
   const start = transport.start.bind(transport), send = transport.send.bind(transport), close = transport.close.bind(transport);
   // Retain transport identity (Pi uses instanceof for stdio diagnostics).
   return Object.assign(transport, {
@@ -30,6 +30,6 @@ export function observeMcpTransport(transport, emit, shuttingDown = () => false)
       if (tracked) pending.set(String(message.id), { method: message.method, cursor: message.params?.cursor });
       try { await send(message); } catch (e) { if (tracked) pending.delete(String(message.id)); error(); throw e; }
     },
-    async close() { await close(); if (shuttingDown()) emit('closed', tools.size); },
+    async close() { await close(); released(); if (shuttingDown()) emit('closed', tools.size); },
   });
 }

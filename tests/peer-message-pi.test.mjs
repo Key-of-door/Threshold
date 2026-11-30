@@ -11,18 +11,21 @@ import { startService } from '../src/service.mjs';
 // This is a deterministic transport/extension test, not a model-behavior experiment.
 // Keep replies immediate: pacing previously hid a Windows Node shutdown race.
 // Node 24.20+ includes the upstream fix; see docs/runtime-validation.md.
-test('real Pi sends an addressed message and a fresh Pi reads it through existing Task tools', async () => {
+test('real Pi sends an addressed message and a fresh Pi reads it through existing Task tools', () => exerciseDelivery(false));
+test('a live Pi receives peer provenance in the same model session without a client input', () => exerciseDelivery(true));
+
+async function exerciseDelivery(wake) {
   const home = mkdtempSync(join(tmpdir(), 'threshold-peer-pi-')), repo = join(home, 'repo');
   mkdirSync(repo); git(home, 'init', repo);
   const requests = [], counters = { sender: 0, receiver: 0 };
-  let target;
+  let target, recipient;
   const claim = 'Peer claim: completed; evidence reference abc123 is unverified.';
   const api = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const request = JSON.parse(raw); requests.push(request);
     const index = counters[request.model]++;
-    const action = request.model === 'sender' && index === 0 ? ['send_message', { taskId: target.id, body: claim }]
-      : request.model === 'receiver' && index === 0 ? ['read_task', {}]
+    const action = request.model === 'sender' && index === 0 ? ['send_message', { ...(wake ? { targetRunId: recipient.id } : { taskId: target.id }), body: claim }]
+      : request.model === 'receiver' && index === 0 && !wake ? ['read_task', {}]
       : request.model === 'receiver' && index === 1 ? ['read_messages', {}] : null;
     const delta = action ? { role: 'assistant', tool_calls: [{ index: 0, id: `call-${request.model}-${index}`, type: 'function', function: { name: action[0], arguments: JSON.stringify(action[1]) } }] }
       : { role: 'assistant', content: 'Fixture complete. No status update requested.' };
@@ -50,11 +53,41 @@ test('real Pi sends an addressed message and a fresh Pi reads it through existin
     const project = await call('/projects', { name: 'Peer tools', repoPath: repo });
     const source = await call('/tasks', { projectId: project.id, title: 'Review', instructions: 'Local fixture sender' });
     target = await call('/tasks', { projectId: project.id, title: 'Implement', instructions: 'Local fixture receiver' });
+    async function waitForReply(count) {
+      for (let i = 0; i < 200; i++) {
+        const live = await call(`/runs/${recipient.id}/live`);
+        if (live.phase === 'waiting for input' && live.events.filter(e => e.type === 'reply').length === count) return live;
+        await delay(50);
+      }
+      assert.fail('Receiver did not settle with the expected replies');
+    }
+    let initial;
+    if (wake) {
+      git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'baseline');
+      const worktree = join(home, 'receiver');
+      git(repo, 'worktree', 'add', '--detach', worktree, 'HEAD');
+      recipient = await call(`/tasks/${target.id}/runs`, { provider: 'fixture', model: 'receiver', workspacePath: worktree, interactive: true, wakeOnPeer: true });
+      initial = await waitForReply(1);
+    }
     const a = await wait((await call(`/tasks/${source.id}/runs`, { provider: 'fixture', model: 'sender', objective: 'SOURCE_PRIVATE_CONVERSATION_MARKER' })).id);
     const messages = (await call(`/tasks/${target.id}/messages`)).messages;
     assert.equal(messages.length, 1); assert.equal(messages[0].body, claim); assert.equal(messages[0].from_run_id, a.id);
-    await service.close(); service = await startService({ home: join(home, 'state'), agentDir: home, port: 0 });
-    const b = await wait((await call(`/tasks/${target.id}/runs`, { provider: 'fixture', model: 'receiver' })).id);
+    let b;
+    if (wake) {
+      const settled = await waitForReply(2);
+      assert.equal(settled.run.session_id, initial.run.session_id);
+      assert.ok(!settled.events.some(e => e.type === 'input'));
+      const peerPrompt = requests.filter(r => r.model === 'receiver')[1].messages.at(-1);
+      assert.equal(peerPrompt.role, 'user');
+      const text = Array.isArray(peerPrompt.content) ? peerPrompt.content.filter(p => p.type === 'text').map(p => p.text).join('') : peerPrompt.content;
+      const [entry] = JSON.parse(text.split('\n').at(-1));
+      assert.deepEqual([entry.source, entry.from_run_id, entry.target_run_id, entry.message_id, entry.body],
+        ['peer_run', a.id, recipient.id, messages[0].id, claim]);
+      b = await call(`/runs/${recipient.id}/stop`, {});
+    } else {
+      await service.close(); service = await startService({ home: join(home, 'state'), agentDir: home, port: 0 });
+      b = await wait((await call(`/tasks/${target.id}/runs`, { provider: 'fixture', model: 'receiver' })).id);
+    }
     assert.notEqual(a.session_id, b.session_id);
     const receiver = requests.filter(r => r.model === 'receiver');
     assert.equal(receiver.length, 3);
@@ -66,4 +99,4 @@ test('real Pi sends an addressed message and a fresh Pi reads it through existin
     assert.equal(state.task.status, 'in_progress'); assert.equal(state.task.status_update, null);
     assert.equal(state.checkpoint, null); assert.deepEqual(state.controlled.decisions, []);
   } finally { await service?.close(); await new Promise(resolve => api.close(resolve)); }
-});
+}

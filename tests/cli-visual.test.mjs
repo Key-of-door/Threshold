@@ -75,17 +75,19 @@ test('capability paths and SHA stay Run-local; selection and missing observation
   assert.doesNotMatch(display(run), /reviewer|scheduler/);
 });
 
-test('Board keeps parallel Runs flat, budgets global and full text on Task detail', () => {
+test('Board keeps parallel Runs flat, counts home-wide and full text on Task detail', () => {
   const project = { id: 'ef2e9b18-full', name: '项目 / Project', repo_path: 'E:/项目' };
   const checkpoint = { summary: 'First line\nSecond line\nLast line', run_id: run.id };
   const task = { id: run.task_id, title: 'Review the CLI', status: 'in_progress', instructions: 'Full task', latestRun: { ...run, status: 'running' },
     unsettledRuns: [{ ...run, status: 'running' }, { ...run, id: 'b028dc71-full', status: 'unknown' }], checkpoint, messageInbox: { count: 2 } };
-  const board = plain(display({ project, tasks: [task], resources: { unsettled: 3, maxParallelRuns: 3, started: 12, maxRuns: 100, remainingStarts: 88 } }, { ...colorful, columns: 38 }));
+  const board = plain(display({ project, tasks: [task], resources: { unsettled: 3, maxParallelRuns: null, started: 12, maxRuns: null, remainingStarts: null } }, { ...colorful, columns: 38 }));
   assert.match(board, /项目 \/ Project\nproject ef2e9b18/);
   assert.equal((board.match(/a317c29d/g) ?? []).length, 1);
   assert.match(board, /unknown  b028dc71/);
   assert.match(board, /Across all Projects in this service home/);
-  assert.doesNotMatch(board, /3 running|Second line/);
+  assert.match(board, /3 unsettled Runs/);
+  assert.match(board, /12 historical starts/);
+  assert.doesNotMatch(board, /slots|remaining|null|3 running|Second line/);
   const detail = plain(display({ task, project, checkpoint, recentRuns: [run], messageInbox: task.messageInbox }, colorful));
   assert.ok(detail.includes(checkpoint.summary));
   assert.match(detail, /Agent summary/);
@@ -115,7 +117,7 @@ test('long real Board prose stays compact without mutating data or clipping deta
   const checkpoint = { summary, run_id: run.id };
   const task = { id: run.task_id, title: 'Parse', status: 'in_progress', instructions: 'Full instructions',
     latestRun: { ...run, objective, status: 'running' }, unsettledRuns: [], checkpoint, messageInbox: { count: 0 } };
-  const value = { project, tasks: [task], resources: { unsettled: 1, maxParallelRuns: 3, started: 1, maxRuns: 10, remainingStarts: 9 } };
+  const value = { project, tasks: [task], resources: { unsettled: 1, maxParallelRuns: null, started: 1, maxRuns: null, remainingStarts: null } };
   const original = JSON.stringify(value);
   for (const columns of [32, 72, 100]) {
     const output = plain(display(value, { ...colorful, columns }));

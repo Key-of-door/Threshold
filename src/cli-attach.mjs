@@ -39,7 +39,7 @@ export async function attachRun({ id, call, options, input = process.stdin, outp
       write('\n' + (value.active ? f.text('accent', next) : f.state(value.run)));
       if (value.run.error) write(f.text('error', value.run.error));
       if (!value.active && value.run.execution?.stopReason) write(f.pair('Stop reason', value.run.execution.stopReason));
-      if (value.active) write(f.text('dim', `${value.resources.unsettled} of ${value.resources.maxParallelRuns} active/unknown Run slots in use. Waiting workers still occupy a slot.`));
+      if (value.active) write(f.text('dim', `${value.resources.unsettled} unsettled Runs in this home. Waiting workers keep their worktrees.`));
       state = next;
     }
     if (!value.available) write(f.text('dim', 'Live activity is not held in this service process. Inspect the Task and Git.'));
@@ -47,6 +47,7 @@ export async function attachRun({ id, call, options, input = process.stdin, outp
   show(snapshot);
   if (!interactiveTerminal || !snapshot.active) return;
   write(f.text('dim', 'Enter to send. /detach or Ctrl+C leaves this view; the Run continues.'));
+  if (snapshot.policy === 'interactive') write(f.text('dim', '/cap attach|detach skill|mcp ABSOLUTE_PATH changes this Run when idle.'));
   write(f.command(`threshold run stop ${f.short(id)}`));
   const detach = () => { detached = true; controller.abort(); };
   const onSignal = () => detach();
@@ -61,6 +62,14 @@ export async function attachRun({ id, call, options, input = process.stdin, outp
     if (sending) { write(f.text('warn', 'The previous input is still being submitted; this input was not sent.')); return; }
     sending = true;
     try {
+      if (/^\/cap(?:\s|$)/.test(line.trim())) {
+        const match = /^\/cap\s+(attach|detach)\s+(skill|mcp)\s+(.+)$/.exec(line.trim());
+        if (!match) throw new Error('Usage: /cap attach|detach skill|mcp ABSOLUTE_PATH');
+        const path = match[3].replace(/^(["'])(.*)\1$/, '$2');
+        const result = await call(`/runs/${id}/capabilities`, { action: match[1], kind: match[2], path }, true);
+        write(result.changed ? 'Capability change applied.' : 'Selection already matches.');
+        return;
+      }
       await call(`/runs/${id}/input`, { message: line }, false, controller.signal);
       // The shared live window will show Pi's acceptance once, including to other observers.
     } catch (error) { if (!detached) write(f.text('error', error.message)); }
