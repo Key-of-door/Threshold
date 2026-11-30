@@ -61,14 +61,14 @@ On **Windows, use Node 24 LTS at 24.20.0 or newer** (validated with 24.21.0):
 24.18/24.19 can crash when Pi exits immediately after a tool call.
 See [runtime validation](docs/runtime-validation.md) for the upstream fix and test evidence.
 Windows workers need Git for Windows Bash; WSL2 workers use Linux Bash.
-Threshold installs Pi and pi-tui **1.7.0** as exact dependencies. Run inspection now shows
-the correct tool count for MCP servers that return numeric request IDs as strings.
-See the [alpha.9 release notes](docs/release-alpha9.md) for validation and upgrade instructions.
+Threshold installs Pi and pi-tui **1.7.0** as exact dependencies. In alpha.10, an idle
+interactive Run can receive a peer's findings and change its selected Skills and MCP servers.
+See the [alpha.10 release notes](docs/release-alpha10.md) for validation and upgrade instructions.
 
 | Environment | Validation evidence |
 | --- | --- |
 | Debian 13.6 x64 Linux (cloud container), Node 24.19.0 | Tested on alpha.7 / Pi 0.99.1: fresh published npm installation with hoisted dependencies, 84/84 source tests, CLI/service lifecycle, real Pi processes, interactive attach/detach, restart handoff/persistence, Project archive/restore and TUI PTY workflows |
-| Windows x64 + Git for Windows Bash, Node 24.21.0 | alpha.9 / Pi 1.7.0 passed 95/95 source tests, including real Pi RPC and MCP calls over stdio and HTTP. A fresh tarball install passed the MCP smoke test. All 60 TUI frames fit at four sizes. |
+| Windows x64 + Git for Windows Bash, Node 24.21.0 | alpha.10 / Pi 1.7.0 passed 102/102 source tests. A clean tarball install exercised peer wakeups, live Skill and MCP changes, and Run counts across service restart. |
 | Ubuntu 24.04 x64 on WSL2 | Tested on alpha.7 / Pi 0.99.1 with a clean npm ci and 84/84 source tests. Earlier alpha.3 install and interactive checks are documented in the user guide. |
 | Other Linux/WSL distributions, macOS | Not yet tested |
 
@@ -92,7 +92,7 @@ threshold --version
 threshold --help
 ```
 
-To install this exact release, use `npm install -g threshold-lite@0.2.0-alpha.9`.
+To install this exact release, use `npm install -g threshold-lite@0.2.0-alpha.10`.
 For a user-writable installation directory, use `npm install -g --prefix PATH threshold-lite@alpha`
 and put `PATH` (Windows) or `PATH/bin` (Linux/macOS) on your shell's PATH.
 
@@ -104,7 +104,7 @@ From a source checkout:
 ```sh
 npm ci
 npm pack
-npm install -g ./threshold-lite-0.2.0-alpha.9.tgz
+npm install -g ./threshold-lite-0.2.0-alpha.10.tgz
 ```
 
 If you already have a `.tgz` package, use `npm install -g PATH_TO_PACKAGE.tgz`.
@@ -161,11 +161,11 @@ MCP configurations are selected per Run, with the same path input in CLI and TUI
 Enter sends a message; `/detach` leaves the view while the worker continues. Use
 `threshold run stop RUN_ID` when you want to end that worker.
 
-In the development checkout, `threshold run --attach --wake-on-peer` also lets a background reviewer
+`threshold run --attach --wake-on-peer` also lets a background reviewer
 address its findings to that Run. The receiver can verify them in its own worktree as soon as it is idle.
 See [peer wake and delivery states](docs/user-guide.md#wake-an-idle-run-with-a-peers-evidence).
 
-In the same development checkout, an idle interactive Run accepts `/cap attach skill ABSOLUTE_PATH` and
+An idle interactive Run accepts `/cap attach skill ABSOLUTE_PATH` and
 `/cap attach mcp ABSOLUTE_PATH` directly in the attached CLI. Use `/cap detach` to withdraw a selection.
 The same controls are in the TUI Run inspector. [Change capabilities during a Run](docs/user-guide.md#change-skills-and-mcp-during-an-interactive-run).
 

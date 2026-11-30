@@ -13,6 +13,7 @@ Start with the [project README](../README.md). This page only says where things 
 
 ## Release notes
 
+- [0.2.0-alpha.10](release-alpha10.md) adds opt-in peer wakeups and live Skill/MCP changes, and removes home-wide Run quotas.
 - [0.2.0-alpha.9](release-alpha9.md) upgrades Pi to 1.7.0 and fixes MCP tool counts for string response IDs.
 - [0.2.0-alpha.8](release-alpha8.md): Run-local MCP capabilities and Pi 1.1.0
 - [0.2.0-alpha.7](release-alpha7.md): Pi 0.99.1 maintenance update

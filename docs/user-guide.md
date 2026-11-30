@@ -434,7 +434,7 @@ PyCharm setup, runtime observations and authentication limits.
 
 ### Change skills and MCP during an interactive Run
 
-In the development checkout, wait for **waiting for input** and type an operator command directly in the attached CLI. The path after the kind is taken as one argument, including spaces.
+Wait for **waiting for input** and type an operator command directly in the attached CLI. The path after the kind is taken as one argument, including spaces.
 
 ```text
 /cap attach skill E:\my project\skills\review\SKILL.md
