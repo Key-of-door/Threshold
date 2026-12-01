@@ -46,8 +46,8 @@ Shutting down WSL ends its processes; persisted project state survives, but an i
 conversation does not. The normal unknown-Run recovery rules still apply after an unclean exit.
 
 The WSL smoke used a local model fixture with real Pi, Bash and collaboration tool execution.
-External provider connectivity/authentication, native Linux, other distributions and macOS
-remain separate validation work. Windows localhost proxies may also need separate WSL setup;
+The later alpha.7 suite passed on WSL2 with Node 24.18.0. Native Debian was checked separately.
+See [validated environments](../README.md#validated-environments). Windows localhost proxies may also need separate WSL setup;
 an installation succeeding does not prove that your provider endpoint is reachable.
 
 ## Provider setup
@@ -298,7 +298,9 @@ authentication or sandbox boundary; use only in the existing trusted-local-user 
 ### Locating data and projects
 
 `threshold serve` prints its home. CLI commands default to the same OS user data directory, independent
-of cwd. No automatic service start or data migration occurs. `--home PATH` selects an isolated instance.
+of cwd. The defaults are `%LOCALAPPDATA%/Threshold` on Windows, `~/Library/Application Support/Threshold` on macOS,
+and `$XDG_STATE_HOME/threshold` or `~/.local/state/threshold` on Linux. Use `--home PATH` on both service
+and client commands to select a different home, including a prototype installation's existing data directory.
 Pi settings and credentials live separately from Threshold's SQLite project data.
 
 `project create` registers the current Git root, or `--repo PATH`; `--name TEXT` is optional. Repeating
@@ -463,9 +465,8 @@ a repository's instruction file has automatically been loaded.
 Finish the current work or intentionally stop it with `threshold service stop` (this stops managed
 workers), then back up the closed service home. Run `npm install -g threshold-lite@alpha`, check
 `threshold --version`, and use `threshold service start`. Keep the same `--home` and, if used,
-`--agent-dir`. Installing a new CLI does not upgrade an already running service. Alpha.3 applies
-schema v7 on startup and preserves existing history; older services refuse a v7 database.
-Use the pre-upgrade backup if you need to downgrade.
+`--agent-dir`. Starting the alpha.10 service upgrades the database to schema 11. Use the
+pre-upgrade backup to return to an older release. [Upgrade instructions](release-alpha10.md#upgrade)
 
 If you temporarily defined a PowerShell `function threshold` to run a source checkout, it still takes
 precedence over the installed npm command. Open a fresh terminal, or remove only that function with

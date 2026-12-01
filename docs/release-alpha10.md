@@ -22,3 +22,5 @@ The first start upgrades the local database to schema 11 for peer delivery and c
 ## Validation
 
 On Windows x64 with Node 24.21.0 and Pi 1.7.0, all 102 source tests passed. A fresh installation of the release tarball exercised addressed peer delivery and in-session Skill and MCP changes using real Pi workers and a local model fixture. Scheduling tests against the installed service covered simultaneous Runs in separate worktrees and historical counts above 100 across restart.
+
+In a live-provider check, a background reviewer reported a failing retry case. The addressed implementer woke with zero intervening client inputs, reproduced the failure and saved a fix that passed both tests. In a separate session, a worker called a newly attached MCP echo tool with a value supplied by a newly attached Skill. The server log confirmed the call and subsequent disconnect.
