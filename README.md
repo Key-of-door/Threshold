@@ -6,7 +6,7 @@ Threshold is a local multi-agent runtime where independent Pi coding agents work
 
 *Time-compressed replay of two recorded sessions.*
 
-- **Persistent Tasks.** A fresh Run can read the Task’s instructions, inbox and checkpoints after the previous worker exits.
+- **Persistent Tasks.** A fresh Run can read the latest acceptance criteria, selected plan, inbox and checkpoints after the previous worker exits.
 - **Independent worktrees.** A reviewer can test the original code while an implementer edits its own copy.
 - **Peer wakeups.** A finding addressed to an opted-in, idle Run can start its next turn. The receiver decides how to act.
 - **Live capabilities.** Attach or detach a Skill or MCP configuration while a Run waits for input and keep the same Pi session.
@@ -28,6 +28,8 @@ Run the commands one at a time. Skip setup if Pi already has your model credenti
 
 After `service start`, you can also open `threshold tui` and do the remaining steps there. In the attached CLI, `/detach` leaves the worker running. Use `threshold run stop RUN_ID` to end it.
 
+In an interactive Run, enter `/task` to revise the shared acceptance criteria or `/plan` to review and choose an approach. Use `/goal` to let the same Run keep working and `/pause` to take back control after the current turn. For a clean Pi session in the same worktree, review and confirm `/fresh`. In the TUI, enter these commands under **Run → Command**. [Alpha.11 release notes](docs/release-alpha11.md)
+
 ## How it fits together
 
 ![One Git Project contains two Tasks, each with its own inbox and checkpoints. In the retry-handling Task, reviewer Run B sends an addressed message to implementer Run A in a separate worktree. Run C works on documentation in the second Task.](docs/media/threshold-architecture.png)
@@ -38,7 +40,7 @@ Pi runs each agent. Threshold stores shared Task records in SQLite. Git holds th
 
 | Environment | Version tested | What ran |
 | --- | --- | --- |
-| Windows x64, Node 24.21.0 | alpha.10 · Pi 1.7.0 | 102 source tests and six checks against a fresh package install |
+| Windows x64, Node 24.21.0 | alpha.11 · Pi 1.7.0 | 111 source tests and two real-Pi workflows against a fresh package install |
 | Debian 13.6 x64, Node 24.19.0 | alpha.7 · Pi 0.99.1 | Published npm install, real Pi workers, CLI and TUI |
 | Ubuntu 24.04 x64 on WSL2, Node 24.18.0 | alpha.7 · Pi 0.99.1 | Clean source install and 84 tests |
 

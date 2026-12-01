@@ -111,7 +111,7 @@ threshold project create --repo "E:/my-project" --init-git
 `run --attach` lists Tasks and models so you can choose numbers rather than copy UUIDs.
 The configured default model is offered, not forced. The guided path also asks for an
 optional objective, Skill path, Extension path and MCP configuration file path. Blank capability inputs mean none;
-the next Run never inherits them. Use repeated flags for multiple capabilities.
+independently launched Runs have their own selections. Use repeated flags for multiple capabilities.
 Native model choices come from Pi's local catalog/configuration, not a live provider query.
 Extension-defined models can still be selected explicitly with `--provider`/`--model`.
 
@@ -192,7 +192,7 @@ threshold run --task ID --provider PROVIDER --model MODEL --thinking high --cont
 ```
 
 All three flags are optional and apply only to the new Run, including an interactive Run.
-They do not edit Pi configuration, change existing Runs, or carry into the next Run.
+Each independent launch chooses its own settings. An explicit `/fresh` replacement reuses the reviewed settings.
 The service API accepts the same selection as `modelSettings: { thinking, contextWindow, maxOutputTokens }`.
 Agent-started Runs also default to an empty selection; they do not inherit these values from their caller.
 
@@ -283,7 +283,7 @@ The view shows completed public replies, compact tool starts/results and client 
 private reasoning or expose the raw Pi conversation. Public activity is limited to 256 events / 256 KiB
 per held Run; long replies are previewed up to 12,000 characters. Eviction is explicitly reported. The service
 retains at most 64 jobs after completed-job eviction, in addition to any active jobs. Live activity is runtime-only and unavailable after service restart. New Runs persist their startup
-execution policy for inspection, but no conversation or prior capability selection is restored into future Runs.
+execution policy for inspection. Each new worker starts its own conversation.
 Use a checkpoint or Message for something that should survive. A fresh Run receives neither this buffer nor
 its predecessor's conversation. Talking about deployment does not issue a Human Decision.
 
@@ -434,9 +434,55 @@ The guided CLI and TUI New Run form also accept absolute MCP JSON file paths. On
 loaded; no global or project `mcp.json` is merged. See [MCP capabilities](mcp.md) for the format,
 PyCharm setup, runtime observations and authentication limits.
 
+### Revise a Task or replace an interactive Run
+
+In **Run → Command**, enter `/task` to open the shared Task instructions. Edit the acceptance criteria and save with Ctrl+S. In an attached CLI, enter `/task` to read the current version, then `/task set TEXT` to replace it. A stale edit reports a conflict. Reopen `/task` to read the latest version before merging your changes.
+
+Each Task starts at v1. A changed save records the previous and new instructions, operator and timestamp. Board shows the revised preview. `threshold status --task ID` shows the full current text. Use `threshold task history --task ID` for before/after records, with `--after REVISION` for later pages.
+
+Saving leaves busy and idle workers in their current phase. Pi takes a snapshot of the Task instructions when it starts a prompt. The current tool loop keeps that snapshot for `read_task`. The next client turn or addressed peer wake receives the new version. Task status, checkpoints, messages and Human Decisions remain separate.
+
+Enter `/fresh` to review the proposed replacement. Confirm with **Stop and start fresh Run** in the TUI or `/fresh confirm` in the attached CLI. Threshold waits for the operator to confirm while the source Run is idle. It validates the model, worktree and selected files before stopping that worker and starting the replacement. If a selected file has changed on disk, review the selection before retrying. If the old exit is abnormal, inspect its status and workspace before starting another Run.
+
+The replacement opens on the same Task and worktree, including uncommitted files. It uses the previous Run's provider, model, requested settings, peer-wake policy and confirmed Skill, MCP and Extension selections. Its initial objective comes from the current Task. The old Run-specific objective, Pi session, transcript and wake counter stay with the previous Run. Both Run IDs are shown, and the new record links to its predecessor.
+
+### Choose a Task plan
+
+In an idle interactive Run, enter `/plan` in the attached CLI or **Run → Command** in the TUI. On a Task without a plan or pending options, this asks that Run to propose two to four approaches with concrete steps. The Run publishes the options to the Task. Its reply appears in the usual activity view.
+
+Open `/plan` again to review the options. In the TUI, enter an optional operator note and choose a letter. In the attached CLI, for example, `/plan choose B Preserve the public API` selects option B with that constraint. After the proposing Run has exited, review the options from **Task → Overview** or use:
+
+```sh
+threshold task plan --task TASK_ID
+threshold task plan --task TASK_ID --proposal PROPOSAL_ID --choice B --note "Preserve the public API"
+```
+
+The Board shows the selected plan and its review status. Open the Task to see all steps and the operator note. An existing Run sees the selection at its next prompt or peer wake, and a `/fresh` Run sees it on its first turn. Selecting a plan records working intent. It does not wake workers, launch steps or grant a controlled-operation decision.
+
+A changed `/task` save marks the selected plan **Needs review**, preserves its steps and note, and retires pending options tied to the old instructions. Saving identical instructions keeps the current state. Use `/plan propose` to request new options. The prior plan stays visible until the operator selects its replacement.
+
+### Continue the current Task with /goal
+
+When an interactive Run shows **waiting for input**, enter `/goal` in the attached CLI or in **Run → Command** in the TUI. The same Pi session and worktree stay open. Each turn uses the current Task instructions and selected plan. To change the acceptance criteria, use `/task`.
+
+At the end of each goal turn, the Run reports its assessment. A concrete next step schedules one more turn after Pi settles. Satisfied criteria, a blocker, a request for approval, risk, an execution limit, or a missing assessment pause continuation. A report of completion leaves the Task's recorded status to the existing Task assessment action. Marking the Task done pauses goal mode on its live Runs. Controlled operations still require their own decision.
+
+If the acceptance criteria changed during a turn that reports completion, the Run pauses for review and identifies the revision it evaluated.
+
+An opted-in Run can wait for a peer's addressed evidence. Waiting consumes no model calls. On delivery the same Run reads the latest Task revision and evaluates the claim. If peer wake is disabled or its wake allowance is exhausted, the Run pauses and shows the reason.
+
+| Command | Effect |
+| --- | --- |
+| `/goal status` | Show the mode, turns started since the last activation, and the latest reason or next step. |
+| `/pause` | Cancel future goal turns and let any current turn finish. Ordinary Run input also pauses continuation and follows the usual delivery rules. |
+| `/goal` | Start again once idle. The Run's model settings still apply. Interactive goal mode has no fixed turn count or time limit. |
+| `/stop` | Stop the worker using the usual Run stop operation. |
+
+Closing the client leaves the service and worker running. A paused goal stays paused if a peer later wakes the Run for ordinary collaboration. A `/fresh` Run starts with goal mode off. After a service restart, the last reason and count can be inspected in Run status. An unknown worker still requires the usual recovery procedure.
+
 ### Change skills and MCP during an interactive Run
 
-Wait for **waiting for input** and type an operator command directly in the attached CLI. The path after the kind is taken as one argument, including spaces.
+Wait for **waiting for input**. In the TUI, choose **Command** beside **Send input to this Run**, type a command and press Enter. In the attached CLI, type the same command at the prompt. The path after the kind is taken as one argument, including spaces.
 
 ```text
 /cap attach skill E:\my project\skills\review\SKILL.md
@@ -450,7 +496,7 @@ The TUI offers **Attach skill**, **Attach mcp** and per-file detach actions unde
 - The selection changes inside the same Pi worker and session. The operation itself makes zero model calls. Send your next input normally. A busy worker returns a conflict; submit the change when it settles. Background Runs and executable Extension entries retain their startup selection.
 - A newly attached Skill contributes its guidance on the next turn. `/skill:name` can explicitly invoke an active Skill. After detach, earlier text and tool results remain in the conversation; the next turn identifies the current selection and treats prior detached guidance as history. Detaching before the next turn also cancels the pending guidance.
 - MCP uses the server's configured direct, codemode or deferred exposure. Detaching withdraws its tools and closes the Run's transport. Other selected servers keep their connections. A remote HTTP server or an external IDE retains its own lifecycle. To adopt edits to a selected file, detach and attach it again.
-- Inspect the Run with `threshold status --run ID` or its full JSON with `--json`. The history records confirmed changes, failed attempts, and attempts whose result could not be confirmed. An unconfirmed control operation pauses further inputs; inspect before stopping that worker. Historical selection survives service restart. Starting a different Run always begins with its own selection.
+- Inspect the Run with `threshold status --run ID` or its full JSON with `--json`. The history records confirmed changes, failed attempts, and attempts whose result could not be confirmed. An unconfirmed control operation pauses further inputs; inspect before stopping that worker. Historical selection survives service restart. An explicit `/fresh` offers the confirmed selection for the replacement.
 
 Use ordinary `git worktree` for parallel edits. The service checks same-repository roots and managed
 workspace occupancy. This is not OS isolation. The service owns workers; one scheduler Run ending does
@@ -465,8 +511,8 @@ a repository's instruction file has automatically been loaded.
 Finish the current work or intentionally stop it with `threshold service stop` (this stops managed
 workers), then back up the closed service home. Run `npm install -g threshold-lite@alpha`, check
 `threshold --version`, and use `threshold service start`. Keep the same `--home` and, if used,
-`--agent-dir`. Starting the alpha.10 service upgrades the database to schema 11. Use the
-pre-upgrade backup to return to an older release. [Upgrade instructions](release-alpha10.md#upgrade)
+`--agent-dir`. Starting the alpha.11 service upgrades the database to schema 13. Use the
+pre-upgrade backup to return to an older release. [Upgrade instructions](release-alpha11.md#upgrade)
 
 If you temporarily defined a PowerShell `function threshold` to run a source checkout, it still takes
 precedence over the installed npm command. Open a fresh terminal, or remove only that function with

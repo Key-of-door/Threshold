@@ -29,7 +29,7 @@ test('v6 migration, archive, restart and restore preserve project history and re
   store.updateTaskStatus(task.id, 'done', 'First increment complete', run.id);
   store.decide(task.id, 'staging', 'deny');
   // Exercise startup from the actual preceding layout with meaningful history.
-  store.db.exec('DROP TABLE capability_changes; DROP TABLE peer_deliveries; ALTER TABLE runs DROP COLUMN execution_json; ALTER TABLE runs DROP COLUMN model_settings_json; ALTER TABLE projects DROP COLUMN archived_at; PRAGMA user_version=6;');
+  store.db.exec('DROP TABLE task_plans; DROP TABLE task_revisions; DROP INDEX runs_fresh_from; ALTER TABLE runs DROP COLUMN fresh_from_run_id; DROP TABLE capability_changes; DROP TABLE peer_deliveries; ALTER TABLE runs DROP COLUMN execution_json; ALTER TABLE runs DROP COLUMN model_settings_json; ALTER TABLE projects DROP COLUMN archived_at; PRAGMA user_version=6;');
   store.close();
 
   const options = { home, agentDir: home, port: 0 };

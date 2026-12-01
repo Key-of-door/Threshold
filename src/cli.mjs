@@ -25,6 +25,7 @@ async function main() {
     ({ values: args, positionals: commands } = parseArgs({ allowPositionals: true, options: {
       ...Object.fromEntries(['home', 'agent-dir', 'port', 'name', 'repo', 'project', 'title', 'instructions', 'instructions-file', 'task', 'provider', 'model', 'run', 'target', 'value', 'objective', 'status', 'note', 'body', 'body-file', 'after', 'limit', 'workspace', 'max-parallel-runs', 'max-runs', 'thinking', 'context-window', 'max-output-tokens', 'turn-timeout'].map(key => [key, { type: 'string' }])),
       skill: { type: 'string', multiple: true }, extension: { type: 'string', multiple: true }, mcp: { type: 'string', multiple: true },
+      proposal: { type: 'string' }, choice: { type: 'string' },
       ...Object.fromEntries(['summary', 'json', 'all', 'include-archived', 'help', 'version', 'ascii', 'no-color', 'no-mouse', 'attach', 'wake-on-peer', 'confirm-reusable', 'init-git'].map(key => [key, { type: 'boolean' }])) } }));
   } catch (error) { report(`${error.message}\nRun threshold --help.`); return 1; }
   if (args.version) { console.log(`threshold ${JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version}`); return 0; }
@@ -148,7 +149,7 @@ async function main() {
     if (args['include-archived'] && command !== 'status') throw new Error('--include-archived is a status option. Use threshold status --all --include-archived.');
     const attach = async id => {
       const { attachRun } = await import('./cli-attach.mjs');
-      return attachRun({ id, call, options: { ...presentation, json: args.json,
+      while (id) id = await attachRun({ id, call, options: { ...presentation, json: args.json,
         redraw: presentation.tty && process.env.TERM !== 'dumb' } });
     };
     const boardDisplay = async project => {
@@ -219,6 +220,15 @@ async function main() {
     } else if (command === 'task update') {
       const task = required('task'), status = required('status'), note = required('note');
       print(await call(`/tasks/${await entity('task', task)}/status`, { status, note }));
+    } else if (command === 'task history') {
+      const id = await entity('task', required('task'));
+      print(await call(`/tasks/${id}/revisions?after=${encodeURIComponent(args.after ?? '0')}&limit=${encodeURIComponent(args.limit ?? '10')}`));
+    } else if (command === 'task plan') {
+      const path = `/tasks/${await entity('task', required('task'))}/plan`;
+      if (args.choice !== undefined || args.proposal !== undefined || args.note !== undefined) {
+        const plan = await call(path, { proposalId: required('proposal'), choice: required('choice').toUpperCase(), note: args.note ?? '' }, true);
+        print({ current: plan, proposal: null });
+      } else print(await call(path));
     } else if (command === 'message send') {
       const task = required('task'), body = textInput('body');
       print(await call(`/tasks/${await entity('task', task)}/messages`, { body }));

@@ -18,7 +18,7 @@ test('v9 inbox migration keeps old client messages and reserves each addressed m
     const task = store.createTask(p.id, 'Review', 'Check'), other = store.createTask(p.id, 'Build', 'Build');
     const sender = store.startRun(task.id, 'fixture', 'fixture'), target = store.startRun(other.id, 'fixture', 'fixture');
     store.sendMessage(other.id, 'old client note');
-    store.db.exec('DROP TABLE capability_changes; DROP TABLE peer_deliveries; PRAGMA user_version=9;');
+    store.db.exec('DROP TABLE task_plans; DROP TABLE task_revisions; DROP INDEX runs_fresh_from; ALTER TABLE runs DROP COLUMN fresh_from_run_id; DROP TABLE capability_changes; DROP TABLE peer_deliveries; PRAGMA user_version=9;');
     store.close(); store = openStore(path);
     const old = store.readMessages(other.id).messages[0];
     assert.equal(old.source, 'client'); assert.equal(old.target_run_id, null);

@@ -6,6 +6,9 @@ import { ProcessTerminal, TuiAltScreen, Editor, VStack, ScrollView, matchesKey, 
 import { display } from './cli-display.mjs';
 import { format, readable } from './cli-format.mjs';
 import { executionLabel } from './execution.mjs';
+import { describeFresh, describeCurrentPlan, describePlanReview, planChoice, planPreview, planRequest, runCommandUsage, parseCapabilityCommand, parseGoalCommand } from './run-command.mjs';
+import { goalLabel } from './run-goal.mjs';
+import { optionLetter } from './task-plans.mjs';
 import { serviceState, startBackground } from './service-process.mjs';
 import { serviceClient, resolveId, projectAtCwd, runDraft, runPayload, gitRead, workspaceObservation, workspaceFile, WriteGate } from './tui-client.mjs';
 import { DocumentView, textBlock as T, action as A, actionRow as R, item, section, heading, fields, tabs, bar, columns, rule } from './tui-components.mjs';
@@ -222,8 +225,8 @@ export class ThresholdTui {
       this.gate.allowRetry(key); this.notice = 'Retry unlocked. Nothing resent; another explicit submission may duplicate the prior write.';
     }))];
   }
-  editText(key, title, value, save, { submitLabel = 'Save value', send = false } = {}) {
-    this.edit = { key, title, save, submitLabel, send };
+  editText(key, title, value, save, { submitLabel = 'Save value', send = false, commandHint } = {}) {
+    this.edit = { key, title, save, submitLabel, send, commandHint };
     this.editor.setText(this.drafts.has(key) ? this.drafts.get(key) : value ?? '');
     this.tui.setFocus(this.editor); this.render();
   }
@@ -266,6 +269,19 @@ export class ThresholdTui {
         this.drafts.delete(form.key); this.form = null;
         if (!this.closed) await this.openRun(value.id);
       }, !this.connected || this.gate.uncertain.has(form.key)), A('cancel', 'Back / keep draft', () => { this.form = null; this.focusReset = true; }))));
+    } else if (form.kind === 'plan') {
+      const { proposal } = form.review;
+      blocks.push(T(describePlanReview(form.review)));
+      if (proposal) {
+        blocks.push(field('note', 'Operator note', form.note, '(optional)', () => {
+          this.editText(form.key+':note', 'Constraint or adjustment for the selected option', form.note, text => { form.note = text; });
+        }, 18));
+        blocks.push(...zone('bottom', ...this.retryControls(form.key), R(...proposal.options.map((option, i) =>
+          A('plan:'+optionLetter(i), 'Choose '+optionLetter(i), () => this.selectPlan(form.taskId, {
+            proposalId: proposal.id, choice: optionLetter(i), note: form.note }), !this.connected || this.gate.uncertain.has(form.key))))));
+      }
+      if (form.runId) blocks.push(...zone('bottom', R(A('ask-plan', 'Ask this Run for alternatives', () => this.reviewPlan(form.taskId, form.runId, true), !this.connected))));
+      blocks.push(...zone('bottom', R(A('close-plan', 'Back', () => { this.form = null; this.focusReset = true; }))));
     } else if (form.kind === 'choices') {
       blocks.push(section('Choices', `${form.choices.length}`), ...form.choices.map(c => item(c.id, c.label, () => { form.pick(c); this.form = form.parent; this.focusReset = true; })));
       blocks.push(...zone('bottom', R(A('cancel', 'Back', () => { this.form = form.parent; this.focusReset = true; }))));
@@ -318,6 +334,81 @@ export class ThresholdTui {
       this.notice = 'Pi accepted the input; processing is not established.'; await this.refresh();
     }, { submitLabel: 'Send to this Run', send: true });
   }
+  runCommandEditor() {
+    const id = this.run.id;
+    this.notice = ''; this.error = '';
+    this.editText(`command:${id}`, `Command / Run ${id}`, '', async text => {
+      const goal = parseGoalCommand(text);
+      if (goal) {
+        if (goal === 'stop') {
+          await this.write(`stop:${id}`, `/runs/${id}/stop`, {});
+          this.notice = 'Stopped Run '+short(id);
+        } else {
+          const state = goal === 'status' ? await this.call(`/runs/${id}/goal`)
+            : await this.write(`goal:${id}:${goal}`, `/runs/${id}/goal`, { action: goal });
+          this.notice = goalLabel(state);
+        }
+        await this.refresh(); return;
+      }
+      if (['/plan', '/plan propose'].includes(text.trim())) {
+        await this.reviewPlan(this.run.task_id, id, text.trim() === '/plan propose');
+        return;
+      }
+      if (/^\/plan(?:\s|$)/.test(text.trim())) {
+        const taskId = this.run.task_id;
+        await this.selectPlan(taskId, planChoice(text.trim(), this.reviewedPlan?.taskId === taskId && this.reviewedPlan.proposalId));
+        return;
+      }
+      if (text.trim() === '/task') {
+        const taskId = this.run.task_id;
+        const { task } = await this.call(`/tasks/${taskId}`);
+        const key = `revise:${taskId}:v${task.revision}`;
+        this.drafts.delete(`command:${id}`);
+        this.editText(key, `Edit Task instructions / ${task.title} / v${task.revision}`, task.instructions, async instructions => {
+          const saved = await this.write(key, `/tasks/${taskId}/revisions`, { expectedRevision: task.revision, instructions });
+          this.error = ''; this.notice = `Task instructions saved / v${saved.revision}`; await this.refresh();
+        }, { submitLabel: 'Save Task instructions', send: true });
+        return;
+      }
+      if (text.trim() === '/fresh') {
+        const draft = await this.call(`/runs/${id}/fresh`);
+        this.simpleForm('fresh', 'Review replacement Run', {}, {}, async (_values, key) => {
+          const next = await this.write(key, `/runs/${id}/fresh`, { confirmation: draft.confirmation });
+          await this.openRun(next.id);
+          this.notice = `Previous Run: ${id} / New Run: ${next.id}`;
+        }, { key: `fresh:${id}`, description: describeFresh(draft), submitLabel: 'Stop and start fresh Run' });
+        return;
+      }
+      const command = parseCapabilityCommand(text);
+      if (!command) throw new Error('Unknown Run command. Use the syntax shown below.');
+      await this.changeRunCapability(id, command);
+    }, { submitLabel: 'Execute', send: true, commandHint: runCommandUsage });
+  }
+  async reviewPlan(taskId, runId, propose = false) {
+    const review = await this.call(`/tasks/${taskId}/plan`);
+    if (runId && (propose || (!review.proposal && !review.current))) {
+      this.reviewedPlan = null;
+      await this.write(`input:${runId}`, `/runs/${runId}/input`, planRequest(review.proposal));
+      this.form = null; this.focusReset = true;
+      this.notice = 'Plan options requested. Open /plan again to review the proposal.';
+      await this.refresh();
+      return;
+    }
+    this.reviewedPlan = { taskId, proposalId: review.proposal?.id };
+    this.form = { kind: 'plan', title: 'Task plan / '+this.task.task.title, key: 'plan:'+(review.proposal?.id ?? taskId), taskId, runId, review, note: '' };
+    this.focusReset = true; this.scroll.scrollToStart(); this.render();
+  }
+  async selectPlan(taskId, choice) {
+    const plan = await this.write('plan:'+choice.proposalId, `/tasks/${taskId}/plan`, choice);
+    this.form = null; this.reviewedPlan = null; this.focusReset = true;
+    this.error = ''; this.notice = 'Selected Task plan: '+plan.title; await this.refresh();
+  }
+  async changeRunCapability(id, command) {
+    this.error = ''; this.notice = '';
+    const result = await this.write(`cap:${id}:${command.kind}`, `/runs/${id}/capabilities`, command);
+    this.notice = result.changed ? 'Capability change applied.' : 'Selection already matches.';
+    await this.refresh();
+  }
   async showGit(workspace, kind = 'status') {
     this.git = await workspaceObservation(workspace, kind); this.gitKind = kind; this.tab = 'git'; this.setPage('task'); this.scroll.scrollToStart();
   }
@@ -358,6 +449,8 @@ export class ThresholdTui {
     b.tasks.forEach((task, i) => {
       if (i) blocks.push(T(''));
       blocks.push(item(`task:${task.id}`, task.title, () => this.openTask(task.id), { right: { text: `${task.status}${this.dot}${short(task.id)}`, tone: task.status === 'done' ? 'ok' : 'dim' } }));
+      if (task.revision > 1) blocks.push(fields([[`Instructions v${task.revision}`, task.instructionsPreview]], { indent: 4, clip: true }));
+      if (task.plan || task.pendingPlanId) blocks.push(fields([['Plan', planPreview(task)]], { indent: 4, clip: true }));
       const runs = [task.latestRun, ...(task.unsettledRuns ?? [])].filter((run, i, all) => run && all.findIndex(r => r?.id === run.id) === i);
       blocks.push(...runs.map(run => this.runItem(run, { indent: 2, live: b.interactions?.[run.id] })));
       if (!runs.length) blocks.push(T('No Runs yet.', 'dim', { indent: 4 }));
@@ -389,7 +482,8 @@ export class ThresholdTui {
     if (this.tab === 'overview') {
       const runs = [...v.recentRuns, ...(this.board?.tasks.find(t => t.id === v.task.id)?.unsettledRuns ?? [])].filter((r, i, all) => all.findIndex(x => x.id === r.id) === i);
       blocks.push(columns([
-        section('Instructions'), T(v.task.instructions),
+        section('Instructions', v.task.revision && `v${v.task.revision}`), T(v.task.instructions),
+        section('Task plan'), T(describeCurrentPlan(v.plan)), ...(v.pendingPlanId ? [R(A('plan-options', 'Review plan options', () => this.reviewPlan(v.task.id)))] : []),
         section('Checkpoint', v.checkpoint ? { text: `agent summary${this.dot}run ${short(v.checkpoint.run_id)}${this.dot}${when(v.checkpoint.created_at)}`, tone: 'dim' } : null),
         v.checkpoint ? T(v.checkpoint.summary) : T('Not saved yet.', 'dim'),
         ...this.gitBlocks(v.currentGit, v.project.repo_path),
@@ -460,23 +554,21 @@ export class ThresholdTui {
       heading(`${this.dot.trimStart()}${phase ? `${phase}${this.dot}live snapshot` : 'live activity unavailable'}`, { lead: this.fmt().state(r), tone: phase && live.active ? 'accent' : 'dim', right: { text: executionLabel(r.execution), tone: 'dim' } }),
       T(`${r.provider} / ${r.model} ${this.dot} ${r.workspace_path ?? 'workspace not recorded'}`, 'dim'),
       T(`Run ${r.id}${live?.available ? `${this.dot}queued ${live.queued}${this.dot}${live.resources.unsettled} unsettled in home` : ''}`, 'dim'),
+      r.execution?.goal && T(goalLabel(r.execution.goal, { detail: false }), r.execution.goal.status === 'paused' ? 'dim' : 'accent'),
       r.error && T(r.error, 'error'),
       typeof r.exit_code === 'number' && T(`Observed exit code: ${r.exit_code}`, r.exit_code === 0 ? 'dim' : 'error'),
       r.execution?.stopReason && T(`Stop reason: ${r.execution.stopReason}`, 'dim'),
       R(A('inspect', this.page === 'inspect' ? 'Public activity' : 'Inspect / configuration', () => { this.setPage(this.page === 'inspect' ? 'run' : 'inspect'); return this.refresh(); }),
         A('detach', 'Back to Task', () => this.openTask(r.task_id)), A('new-run', 'Start fresh Run', () => this.newRun(), Boolean(this.project?.archived_at)),
         ...(active(r) ? [A('stop-run', 'Stop this Run', async () => { await this.write(`stop:${r.id}`, `/runs/${r.id}/stop`, {}); this.notice = 'Stop requested. Await exit observation; Task state unchanged.'; await this.refresh(); }, !this.connected || live?.phase === 'stopping', { tone: 'warn' })] : [])),
-      ...(active(r) ? this.retryControls(`stop:${r.id}`) : []));
+      ...(active(r) ? [...this.retryControls(`stop:${r.id}`), ...this.retryControls(`goal:${r.id}:start`), ...this.retryControls(`goal:${r.id}:pause`)] : []));
     if (this.page === 'inspect') {
       blocks.push(T(display(r, { ascii: this.options.ascii, columns: this.terminal.columns })), R(A('run-git', 'Observe this Run workspace', () => this.showGit(r.workspace_path))));
       if (r.execution?.mode === 'interactive' && active(r)) {
         const disabled = !this.connected || live?.phase !== 'waiting for input';
         for (const [kind, files] of [['skill', r.capabilities?.skills], ['mcp', r.capabilities?.mcp]]) {
           const key = `cap:${r.id}:${kind}`;
-          const change = async (action, path) => {
-            await this.write(key, `/runs/${r.id}/capabilities`, { action, kind, path });
-            await this.refresh();
-          };
+          const change = (action, path) => this.changeRunCapability(r.id, { action, kind, path });
           blocks.push(...this.retryControls(key), R(A('attach-'+kind, 'Attach '+kind, () =>
             this.editText(key, 'Absolute '+kind+' path', '', path => change('attach', path.trim()), { submitLabel: 'Attach' }), disabled || this.gate.uncertain.has(key))));
           for (const file of files ?? []) blocks.push(R(A('detach-'+file.path, 'Detach '+file.path, () => change('detach', file.path), disabled || this.gate.uncertain.has(key))));
@@ -488,7 +580,9 @@ export class ThresholdTui {
       const accepting = this.connected && live?.active && live.phase !== 'stopping';
       blocks.push(...zone('bottom', ...this.retryControls(`input:${r.id}`),
         T(accepting ? `Input goes to run ${short(r.id)} only${this.dot}not the Task inbox` : 'Not accepting input now (disconnected, stopping or no active live observation). Drafts are kept.', accepting ? 'dim' : 'warn'),
-        R(A('input', 'Send input to this Run', () => this.runEditor(), !accepting || this.gate.uncertain.has(`input:${r.id}`), { tone: 'accent' }))));
+        R(A('input', 'Send input to this Run', () => this.runEditor(), !accepting || this.gate.uncertain.has(`input:${r.id}`), { tone: 'accent' }),
+          ...(r.execution?.mode === 'interactive' ? [A('run-command', 'Command', () => this.runCommandEditor(), !accepting)] : []),
+          ...(this.task?.pendingPlanId ? [A('pending-plan', 'Review plan options', () => this.reviewPlan(r.task_id), !this.connected)] : []))));
     } else if (r.status === 'unknown') {
       blocks.push(...zone('bottom', T(r.workspace_recovery ? 'Workspace confirmed reusable; old outcome remains unknown.' : 'Unresolved exit holds this worktree. Independently check the old worker.', 'warn'),
         !r.workspace_recovery && R(A('recover', 'Recover workspace occupancy', () => this.recoverRun()))));
@@ -593,7 +687,7 @@ export class ThresholdTui {
     return [strong({ service: 'Service', commands: 'Commands' }[this.page] ?? 'Projects')];
   }
   hints() {
-    const hints = this.edit ? [`ctrl+s ${this.edit.submitLabel.toLowerCase()}`, 'enter newline', 'tab buttons', 'esc keep draft', 'ctrl+c quit UI']
+    const hints = this.edit ? [this.edit.commandHint ? 'enter execute' : 'enter newline', `ctrl+s ${this.edit.submitLabel.toLowerCase()}`, 'tab buttons', 'esc keep draft', 'ctrl+c quit UI']
       : ['enter open', 'esc back', this.options.ascii ? 'tab/arrows select' : 'tab/↑↓ select', '/ commands', 'ctrl+r refresh', 'ctrl+c quit UI'];
     return hints.join(this.options.ascii ? '  ' : this.dot);
   }
@@ -638,7 +732,7 @@ export class ThresholdTui {
     if (top.length) entries.push({ component: this.top, basis: 'auto' });
     entries.push({ component: this.scroll, basis: 0, grow: 1, minSize: 2 });
     if (this.edit) {
-      this.editorHead.setBlocks([rule(), T(this.edit.title, 'accent'), ...notes]);
+      this.editorHead.setBlocks([rule(), T(this.edit.title, 'accent'), ...notes, ...(this.edit.commandHint ? [T(this.edit.commandHint, 'dim')] : [])]);
       this.editorActions.setBlocks([...this.retryControls(this.edit.key), R(A('edit:save', this.edit.submitLabel, () => this.saveEdit(), this.edit.send && (!this.connected || this.gate.uncertain.has(this.edit.key))),
         A('edit:cancel', 'Back / keep draft', () => { this.edit = null; this.focusReset = true; this.tui.setFocus(this.doc); }))]);
       entries.push({ component: this.editorHead, basis: 'auto', maxSize: 6 }, { component: this.editor, basis: 'auto', minSize: 3, maxSize: Math.max(5, Math.floor(rows * 0.45)) },
@@ -670,7 +764,8 @@ export class ThresholdTui {
     if (this.gate.pending || this.actionPending) return { consume: true };
     if (matchesKey(data, 'escape')) { this.invoke(() => this.back()); return { consume: true }; }
     if (this.edit) {
-      if (matchesKey(data, 'ctrl+s') || matchesKey(data, 'ctrl+enter')) { this.invoke(() => this.saveEdit()); return { consume: true }; }
+      const executeLine = this.edit.commandHint && this.tui.getFocusedComponent() === this.editor && matchesKey(data, 'enter');
+      if (executeLine || matchesKey(data, 'ctrl+s') || matchesKey(data, 'ctrl+enter')) { this.invoke(() => this.saveEdit()); return { consume: true }; }
       if (matchesKey(data, 'tab') || matchesKey(data, 'shift+tab')) {
         const focus = this.tui.getFocusedComponent();
         if (focus === this.editor) this.tui.setFocus(this.editorActions);

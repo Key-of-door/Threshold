@@ -70,7 +70,7 @@ test('capability paths and SHA stay Run-local; selection and missing observation
   assert.ok(output.includes('a'.repeat(64)));
   assert.match(output, /Extension\n  scheduler/);
   assert.match(output, /does not establish extension loading or execution/);
-  assert.match(output, /next Run inherits no selection/);
+  assert.match(output, /Independent launches choose their own files/);
   assert.match(display({ ...run, capabilities: null }), /Selection was not recorded/);
   assert.doesNotMatch(display(run), /reviewer|scheduler/);
 });

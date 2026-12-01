@@ -150,6 +150,64 @@ test('frame: location matches the page, Back restores reading position/selection
   } finally { app.close(); app.tui.stop(); await f.service.close(); }
 });
 
+test('Run Command executes on Enter, keeps rejected drafts, and shares the Inspect capability selection', async () => {
+  const f = await fixture(), terminal = new Terminal();
+  terminal.columns = 100; terminal.rows = 42;
+  const app = new ThresholdTui({ home: f.home, cwd: f.repo, terminal, options: { ascii: true } });
+  const running = app.start();
+  try {
+    await until(() => app.board && !app.actionPending);
+    const run = await f.call(`/tasks/${f.task.id}/runs`, { provider: 'fixture', model: 'fixture', interactive: true });
+    const worker = f.workers[0];
+    worker.changeCapability = async () => ({ status: 'applied', skills: [] });
+    await app.openRun(run.id);
+    assert.equal(app.bottom.selected, 'input');
+    terminal.input('\r'); await until(() => app.edit && !app.actionPending);
+    app.editor.setText('/literal message');
+    terminal.input('\x1b'); await until(() => !app.edit && !app.actionPending);
+
+    async function openCommand() {
+      app.bottom.selected = 'input';
+      terminal.input('\t'); assert.equal(app.bottom.selected, 'run-command');
+      terminal.input('\r'); await until(() => app.edit && !app.actionPending);
+    }
+    async function execute() {
+      terminal.input('\r'); await until(() => !app.actionPending);
+    }
+    await openCommand();
+    assert.equal(app.editor.getExpandedText(), '');
+    assert.match(app.editorHead.render(100).join('\n'), /\/cap attach\|detach/);
+    for (const [text, error] of [['/unknown', /Unknown Run command/], ['/cap attach skill relative', /absolute/],
+      ['/cap attach mcp one\n/cap detach mcp two', /one Run command/]]) {
+      app.editor.setText(text); await execute();
+      assert.match(app.error, error); assert.equal(app.editor.getExpandedText(), text);
+    }
+
+    const mcp = join(f.home, 'my project config.json');
+    writeFileSync(mcp, JSON.stringify({ mcpServers: { fixture: { command: process.execPath, enabled: false } } }));
+    const attach = `/cap attach mcp "${mcp}"`;
+    app.editor.setText(attach); await execute();
+    assert.match(app.error, /idle interactive Run/);
+    terminal.input('\x1b'); await until(() => !app.edit && !app.actionPending);
+    worker.settle(); await app.refresh();
+    await openCommand(); assert.equal(app.editor.getExpandedText(), attach);
+    await execute();
+    assert.equal(app.edit, null); assert.equal(app.error, '');
+    assert.equal(app.run.capabilities.mcp.length, 1);
+    await app.openRun(run.id, true);
+    assert.ok(app.doc.has('detach-' + app.run.capabilities.mcp[0].path));
+    await app.openRun(run.id);
+    await openCommand(); app.editor.setText(`/cap detach mcp ${mcp}`); await execute();
+    assert.equal(app.edit, null); assert.equal(app.run.capabilities.mcp.length, 0);
+    assert.deepEqual(worker.inputs, []);
+
+    app.bottom.selected = 'input'; terminal.input('\r'); await until(() => app.edit && !app.actionPending);
+    assert.equal(app.editor.getExpandedText(), '/literal message');
+    terminal.input('\x13'); await until(() => !app.edit && !app.actionPending);
+    assert.deepEqual(worker.inputs, ['/literal message']);
+  } finally { app.close(); await running; await f.service.close(); }
+});
+
 test('Board return preserves a nonzero reading position across pending frames and Project switches', async () => {
   const terminal = new Terminal(); terminal.columns = 100; terminal.rows = 30;
   const project = { id: 'project-a', name: 'Project A', repo_path: 'E:\\fixture-a' };

@@ -39,12 +39,19 @@ Use `--project` to scope Task/Run lookup. Choose either `--task` or `--run`, not
   Messages and checkpoints retain their source. They are narratives to check against the workspace, not test results.
 - **New Run:** choose its objective, existing workspace, model, thinking, context/output ceilings, execution mode
   and explicit Skill/Extension/MCP configuration paths (one per line). Configuration belongs to this Run. Under **Run → Inspect / configuration**, an idle interactive Run can attach Skill or MCP paths and detach individual entries.
-  Fresh Runs do not inherit capability selections. For an interactive Run, **Wake when addressed by a peer Run**
+  New Run forms start with empty capability selections. For an interactive Run, **Wake when addressed by a peer Run**
   allows targeted evidence to start another turn once the worker is idle. This is off by default.
   MCP uses selected JSON files only; global/project MCP discovery stays off. Run Inspect includes selection
   metadata and timestamped transport observations. See [MCP capabilities](mcp.md).
 - **Run:** inspect startup configuration and public activity, send input, or explicitly stop that Run.
   Run lifecycle, working/waiting phase and client connection state are displayed separately.
+  In a live interactive Run, choose **Command** beside **Send input to this Run**. For example, type
+  `/cap attach mcp "/work/my project/pycharm.json"` and press Enter. Capability changes require an idle Run.
+  An invalid command stays in the editor for correction. **Send input to this Run** sends the text as entered, including leading slashes.
+  Use `/task` to edit this Task's shared instructions. Enter adds a line in the Task editor and **Save Task instructions** or Ctrl+S saves a revision.
+  Use `/plan` in an idle Run to request alternatives. When the options arrive, open **Review plan options**, add an optional constraint and choose a letter. After reviewing, you can also use **Command** and enter `/plan choose B Preserve the public API`. If the Task already has a plan, `/plan` shows it and `/plan propose` asks for alternatives.
+  Use `/goal` in an idle interactive Run to keep working on the current Task across turns. The Run header shows the mode, turn count and reason. Use `/goal status` for the full note, `/pause` to let the current turn finish, or `/stop` to end the worker. Sending ordinary input also pauses automatic continuation.
+  Use `/fresh` to review the current Run's model, worktree, peer-wake policy and selected files. **Stop and start fresh Run** replaces the idle worker and opens the new Run.
 - **Git:** inspect the chosen workspace's status, tracked staged/unstaged diff or a small text file. Workspace and
   observation time stay visible; checkpoint Git describes a historical observation.
 - **Service:** inspect home-wide Run counts and unresolved worktrees, or explicitly start/stop the service.
@@ -60,7 +67,8 @@ status with a note. Input acceptance does not prove processing. An unconfirmed w
 | --- | --- |
 | Select and activate | Tab / Shift+Tab or arrows, then Enter; or click |
 | Return | Esc; unsent editor/form drafts stay in this TUI process |
-| Commands | `/` outside editors, or Ctrl+P |
+| Global Commands menu | `/` or Ctrl+P outside editors |
+| Run command | **Command** next to the Run input button, then Enter or **Execute** |
 | Scroll | PageUp/PageDown, wheel/trackpad, scrollbar |
 | Search scrolling content | Ctrl+Shift+F; fixed header/footer and other pages are outside this search |
 | Refresh | Ctrl+R |

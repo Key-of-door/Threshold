@@ -7,7 +7,7 @@
 | Navigate the Board or interact with a worker | [TUI guide](tui.md) |
 | Give a Run access to an MCP server, including PyCharm | [MCP setup](mcp.md) |
 | Understand what survives a Run and who can act | [Runtime design](design/runtime.md) |
-| Upgrade an existing installation | [Alpha.10 release notes](release-alpha10.md) |
+| Upgrade an existing installation | [Alpha.11 release notes](release-alpha11.md) |
 | Choose a Node version on Windows | [Runtime validation](runtime-validation.md) |
 
 Earlier releases and their documentation are available in the [Git tags](https://github.com/Key-of-door/Threshold/tags).

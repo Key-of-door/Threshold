@@ -2,6 +2,8 @@ import { createInterface, clearLine, cursorTo } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { format, preview } from './cli-format.mjs';
 import { executionLabel } from './execution.mjs';
+import { describeFresh, describePlanReview, planChoice, planRequest, runCommandUsage, parseCapabilityCommand, parseGoalCommand } from './run-command.mjs';
+import { goalLabel } from './run-goal.mjs';
 
 export function activityText(event, options = {}) {
   const f = format(options);
@@ -29,6 +31,7 @@ export async function attachRun({ id, call, options, input = process.stdin, outp
   write(f.text('dim', `${snapshot.policy ?? 'Unavailable'} worker / conversation is temporary`));
   if (snapshot.run.objective) write(f.pair('Work', snapshot.run.objective));
   if (snapshot.run.execution) write(f.pair('Execution', executionLabel(snapshot.run.execution)));
+  if (snapshot.run.execution?.goal) write(f.text('dim', goalLabel(snapshot.run.execution.goal)));
   let state;
   function show(value) {
     if (value.truncated) write(f.text('dim', 'Earlier live activity is no longer available.'));
@@ -47,7 +50,7 @@ export async function attachRun({ id, call, options, input = process.stdin, outp
   show(snapshot);
   if (!interactiveTerminal || !snapshot.active) return;
   write(f.text('dim', 'Enter to send. /detach or Ctrl+C leaves this view; the Run continues.'));
-  if (snapshot.policy === 'interactive') write(f.text('dim', '/cap attach|detach skill|mcp ABSOLUTE_PATH changes this Run when idle.'));
+  if (snapshot.policy === 'interactive') write(f.text('dim', runCommandUsage));
   write(f.command(`threshold run stop ${f.short(id)}`));
   const detach = () => { detached = true; controller.abort(); };
   const onSignal = () => detach();
@@ -55,18 +58,77 @@ export async function attachRun({ id, call, options, input = process.stdin, outp
   rl = createInterface({ input, output, terminal: Boolean(options.redraw), historySize: 30 });
   rl.setPrompt(options.ascii ? '> ' : '› ');
   rl.on('SIGINT', detach); rl.on('close', detach);
-  let sending = false;
+  let sending = false, taskVersion, fresh, replacing, nextRun, reviewedProposal;
   rl.on('line', async line => {
     if (line.trim() === '/detach') { detach(); return; }
     if (!line.trim()) { rl.prompt(); return; }
     if (sending) { write(f.text('warn', 'The previous input is still being submitted; this input was not sent.')); return; }
     sending = true;
     try {
-      if (/^\/cap(?:\s|$)/.test(line.trim())) {
-        const match = /^\/cap\s+(attach|detach)\s+(skill|mcp)\s+(.+)$/.exec(line.trim());
-        if (!match) throw new Error('Usage: /cap attach|detach skill|mcp ABSOLUTE_PATH');
-        const path = match[3].replace(/^(["'])(.*)\1$/, '$2');
-        const result = await call(`/runs/${id}/capabilities`, { action: match[1], kind: match[2], path }, true);
+      const text = line.trim(), taskId = snapshot.run.task_id;
+      const goal = parseGoalCommand(text);
+      if (goal) {
+        if (goal === 'stop') {
+          await call(`/runs/${id}/stop`, {});
+          write(f.text('dim', 'Stopped Run '+f.short(id)));
+        } else {
+          const state = goal === 'status' ? await call(`/runs/${id}/goal`) : await call(`/runs/${id}/goal`, { action: goal }, true);
+          write(f.text('dim', goalLabel(state)));
+        }
+        return;
+      }
+      if (/^\/plan(?:\s|$)/.test(text)) {
+        const path = `/tasks/${taskId}/plan`;
+        if (text === '/plan' || text === '/plan propose') {
+          const review = await call(path);
+          if (text === '/plan propose' || (!review.current && !review.proposal)) {
+            reviewedProposal = null;
+            await call(`/runs/${id}/input`, planRequest(review.proposal));
+            write(f.text('dim', 'Plan options requested. Open /plan again to review the proposal.'));
+          } else {
+            reviewedProposal = review.proposal;
+            write(f.text('', describePlanReview(review)));
+            write(f.text('dim', review.proposal ? '/plan choose LETTER [note]  |  /plan propose' : 'Use /plan propose to request alternatives.'));
+          }
+        } else {
+          const plan = await call(path, planChoice(text, reviewedProposal?.id), true);
+          reviewedProposal = null;
+          write(f.text('ok', 'Selected Task plan: '+plan.title));
+        }
+        return;
+      }
+      if (/^\/task(?:\s|$)/.test(text)) {
+        if (text === '/task') {
+          const { task } = await call(`/tasks/${taskId}`);
+          taskVersion = task.revision;
+          write(f.text('head', `${task.title} / instructions v${taskVersion}`));
+          write(f.text('', task.instructions));
+          write(f.text('dim', 'Use /task set TEXT to replace these instructions, or use the TUI for multiline editing.'));
+        } else {
+          if (!text.startsWith('/task set ') || !taskVersion) throw new Error('Read /task first, then use /task set TEXT.');
+          const saved = await call(`/tasks/${taskId}/revisions`, { expectedRevision: taskVersion, instructions: text.slice('/task set '.length) }, true);
+          taskVersion = saved.revision;
+          write(f.text('ok', `Task instructions saved / v${taskVersion}`));
+        }
+        return;
+      }
+      if (/^\/fresh(?:\s|$)/.test(text)) {
+        if (text === '/fresh') {
+          fresh = await call(`/runs/${id}/fresh`);
+          write(f.text('', describeFresh(fresh)));
+          write(f.text('dim', 'Use /fresh confirm to replace this Run.'));
+        } else {
+          if (text !== '/fresh confirm' || !fresh) throw new Error('Review /fresh first, then use /fresh confirm.');
+          replacing = call(`/runs/${id}/fresh`, { confirmation: fresh.confirmation }, true);
+          const next = await replacing;
+          nextRun = next.id;
+          write(f.text('ok', `Previous Run: ${id} / New Run: ${nextRun} / Task: ${taskId}`));
+        }
+        return;
+      }
+      const command = parseCapabilityCommand(line);
+      if (command) {
+        const result = await call(`/runs/${id}/capabilities`, command, true);
         write(result.changed ? 'Capability change applied.' : 'Selection already matches.');
         return;
       }
@@ -77,16 +139,19 @@ export async function attachRun({ id, call, options, input = process.stdin, outp
   });
   rl.prompt();
   try {
-    while (!detached && snapshot.active) {
+    while (!detached && snapshot.active && !nextRun) {
       await delay(500, undefined, { signal: controller.signal });
       snapshot = await fetchLive(cursor); show(snapshot);
     }
   } catch (error) {
     if (!detached) { lost = true; write(f.text('error', 'Connection lost. Live state is no longer available.')); write(f.text('dim', error.message)); }
   } finally {
+    // The stop can become visible to polling before the replacement POST returns.
+    await replacing?.catch(() => {});
     const wasDetached = detached;
     detached = true; controller.abort(); rl.close();
     process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal);
+    if (wasDetached) nextRun = undefined;
     if (wasDetached || lost) {
       write(`Detached from Run ${f.short(id)}. No stop was requested.`);
       if (sending) write(f.text('warn', 'An input submission was pending. Delivery is unconfirmed; inspect activity before resending.'));
@@ -95,4 +160,5 @@ export async function attachRun({ id, call, options, input = process.stdin, outp
     }
   }
   if (lost) throw new Error('Live connection lost; no stop was requested.');
+  return nextRun;
 }

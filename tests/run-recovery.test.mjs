@@ -12,6 +12,27 @@ import { startService } from '../src/service.mjs';
 import { display } from '../src/cli-display.mjs';
 
 const exec = promisify(execFile), cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
+
+test('unobserved worker exits retain the last goal count and require explicit worktree recovery', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'threshold-goal-recovery-')), 'project.sqlite');
+  let store = openStore(path);
+  try {
+    const project = store.createProject('Recovery', '/repo'), task = store.createTask(project.id, 'Review', 'Check changes');
+    const ids = ['active', 'waiting_for_peer'].map((status, i) => {
+      const run = store.startRun(task.id, 'fixture', 'fixture', null, undefined, '/tree-'+i, null, {}, { mode: 'interactive' });
+      store.running(run.id, 'session-'+i);
+      store.saveRunGoal(run.id, { status, reason: 'goal_turn', turns: 4, note: '' });
+      return run.id;
+    });
+    store.close(); store = openStore(path);
+    for (const id of ids) {
+      const run = store.run(id);
+      assert.equal(run.status, 'unknown');
+      assert.ok(store.worktreeOccupied(run.workspace_path));
+      assert.deepEqual(run.execution.goal, { status: 'paused', reason: 'service_restarted', turns: 4, note: 'Worker exit is unknown.' });
+    }
+  } finally { store.close(); }
+});
 test('restart UNKNOWN retains occupancy until explicit client recovery, without rewriting history or stopping a new worker', async () => {
   const home = mkdtempSync(join(tmpdir(), 'threshold-recovery-'));
   git(home, 'init', join(home, 'repo'));
@@ -21,7 +42,7 @@ test('restart UNKNOWN retains occupancy until explicit client recovery, without 
   const old = store.startRun(task.id, 'fixture', 'fixture', 'Old work', undefined, repo);
   store.running(old.id, 'old-session');
   // Persist exactly the pre-release v5 layout, exercising the additive migration on restart.
-  store.db.exec('DROP TABLE capability_changes; DROP TABLE peer_deliveries; ALTER TABLE runs DROP COLUMN execution_json; ALTER TABLE runs DROP COLUMN model_settings_json; ALTER TABLE runs DROP COLUMN workspace_recovery_json; ALTER TABLE projects DROP COLUMN archived_at; PRAGMA user_version=5;');
+  store.db.exec('DROP TABLE task_plans; DROP TABLE task_revisions; DROP INDEX runs_fresh_from; ALTER TABLE runs DROP COLUMN fresh_from_run_id; DROP TABLE capability_changes; DROP TABLE peer_deliveries; ALTER TABLE runs DROP COLUMN execution_json; ALTER TABLE runs DROP COLUMN model_settings_json; ALTER TABLE runs DROP COLUMN workspace_recovery_json; ALTER TABLE projects DROP COLUMN archived_at; PRAGMA user_version=5;');
   store.close();
   let starts = 0, stops = 0;
   const workerFactory = () => {

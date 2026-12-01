@@ -19,7 +19,7 @@ export function serviceClient(home, { fetchImpl = fetch, signal } = {}) {
     catch { throw Object.assign(new Error(`No readable service address in ${home}. Use Service / start, or threshold service start --home "${home}".`), { unavailable: true }); }
     let response, result;
     const headers = { 'content-type': 'application/json' };
-    if (write && /^\/runs\/[a-f0-9-]+\/capabilities$/.test(path))
+    if (write && /^(?:\/runs\/[a-f0-9-]+\/(?:capabilities|fresh|goal)|\/tasks\/[a-f0-9-]+\/(?:revisions|plan))$/.test(path))
       headers.authorization = 'Bearer '+(await readFile(join(home, 'human.key'), 'utf8')).trim();
     try {
       response = await fetchImpl(new URL(path, info.url), { method: write ? 'POST' : 'GET',

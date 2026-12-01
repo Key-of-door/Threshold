@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, openSync, closeSync, readFileSync, writeFileSync, unlinkSync, realpathSync } from 'node:fs';
 import { resolve, join, isAbsolute } from 'node:path';
 import { openStore } from './store.mjs';
@@ -11,14 +11,22 @@ import { checkModel, modelChoices } from './pi-config.mjs';
 import { runtimeError } from './runtime-error.mjs';
 import { runSettings, validateModelSettings, observedModelSettings } from './run-settings.mjs';
 import { executionSettings, defaultTurnTimeoutSeconds } from './execution.mjs';
-import { peerWake } from './peer-wake.mjs';
+import { interactiveTurns } from './interactive-turns.mjs';
+import { runGoal } from './run-goal.mjs';
 
 const problem = (status, message) => Object.assign(new Error(message), { status });
 function requestEnd(job, source) {
   if (job.stopReason) return;
   const idle = job.interactive && job.ready && job.phase === 'waiting for input' && !job.inputPending && !job.awaitingStart && !(job.queued > 0);
   job.stopReason = `${source}${idle ? '_idle' : ''}`;
+  job.goal?.pause(source, 'The Run is stopping.');
   job.cancelled = true; job.ready = false; job.phase = 'stopping'; job.endRequested();
+}
+async function stopJob(job, source) {
+  if (!job?.active) return;
+  requestEnd(job, source);
+  await job.worker?.stop();
+  await job.done;
 }
 const text = (value, name, max = 12000) => {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw problem(400, `Invalid ${name}`);
@@ -84,6 +92,7 @@ async function updateCapabilities(store, runId, job, action, kind, selectedPath)
   } catch (error) {
     if (error.status === 422) throw error;
     job.capUnconfirmed = true;
+    job.goal?.pause('capability_unconfirmed', 'Inspect the Run capability change.');
     job.observation.capabilityState = 'unconfirmed';
     job.live.add('error', { text: 'Capability change unconfirmed. Inspect the Run before stopping it.' });
     throw problem(502, 'Capability change unconfirmed. Further prompts are paused; inspect the Run and stop it before starting fresh.');
@@ -93,7 +102,7 @@ async function updateCapabilities(store, runId, job, action, kind, selectedPath)
     for (const name of Object.keys(job.observation.mcp ?? {})) {
       if (!selected.has(name)) delete job.observation.mcp[name];
     }
-    job.peer?.schedule();
+    job.turns?.schedule();
   }
 }
 
@@ -138,10 +147,27 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
     };
     function sendMessage(taskId, data, run) {
       const saved = store.sendMessage(taskId, text(data.body, 'body', 6000), run?.id, data.targetRunId, data.replyToMessageId);
-      if (saved.target_run_id) jobs.get(saved.target_run_id)?.peer?.schedule();
+      if (saved.target_run_id) jobs.get(saved.target_run_id)?.turns?.schedule();
       return saved;
     }
-    async function launch(taskId, provider, model, objective, skills, extensions, workspace, startedBy = null, interactive = false, settings, turnTimeoutSeconds, mcp, wakeOnPeer = false) {
+    function assessTask(id, data, runId) {
+      const task = store.updateTaskStatus(id, taskStatus(data.status), text(data.note, 'note', 3000), runId);
+      if (task.status === 'done') {
+        for (const job of jobs.values()) if (job.taskId === id) job.goal?.pause('task_done', 'The Task is marked done.');
+      }
+      return task;
+    }
+    function freshDraft(run) {
+      const job = jobs.get(run.id);
+      if (!job?.active || !job.interactive || !job.ready || job.stopping || job.cancelled || job.capChanging || job.capUnconfirmed)
+        throw problem(409, 'Fresh requires a live interactive Run with a confirmed configuration.');
+      const task = store.task(run.task_id);
+      const draft = { previousRunId: run.id, taskId: task.id, taskTitle: task.title, revision: task.revision,
+        provider: run.provider, model: run.model, modelSettings: run.modelSettings.requested, workspacePath: run.workspace_path,
+        wakeOnPeer: Boolean(run.execution.wakeOnPeer), capabilities: run.capabilities };
+      return { ...draft, confirmation: createHash('sha256').update(JSON.stringify(draft)).digest('hex') };
+    }
+    async function launch(taskId, provider, model, objective, skills, extensions, workspace, startedBy = null, interactive = false, settings, turnTimeoutSeconds, mcp, wakeOnPeer = false, replacement) {
       if (typeof interactive !== 'boolean') throw problem(400, 'interactive must be a boolean');
       if (typeof wakeOnPeer !== 'boolean' || (wakeOnPeer && (!interactive || startedBy)))
         throw problem(400, 'wakeOnPeer requires a client-started interactive Run');
@@ -161,21 +187,35 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
       let repo;
       try { repo = worktreePath(state.project.repo_path, workspace); }
       catch { throw problem(400, 'Workspace must be a worktree root of the Project Git repository'); }
-      if (store.worktreeOccupied(repo))
+      if (!replacement && store.worktreeOccupied(repo))
         throw problem(409, 'A worker is active or its exit is unknown in this worktree; inspect it or use another worktree');
       let capabilities;
       try { capabilities = selectCapabilities(skills, extensions, mcp); }
       catch { throw problem(400, 'Invalid capability selection: use existing absolute local skill/extension/MCP file paths; MCP files require valid mcpServers entries with unique server names'); }
+      if (replacement) {
+        const old = store.run(replacement.previousRunId), job = jobs.get(old.id);
+        if (freshDraft(old).confirmation !== replacement.confirmation || JSON.stringify(capabilities) !== JSON.stringify(old.capabilities))
+          throw problem(409, 'Task or capability selection changed. Review /fresh again and verify the selected files.');
+        if (job.phase !== 'waiting for input' || job.inputPending || job.awaitingStart || job.queued)
+          throw problem(409, 'Wait for this Run to finish its current turn before confirming /fresh.');
+        await stopJob(job, 'client_stop');
+        const stopped = store.run(old.id);
+        if (stopped.status !== 'ended' || stopped.error || stopped.exit_code !== 0 || shuttingDown || store.worktreeOccupied(repo))
+          throw problem(409, 'The previous Run was stopped. Inspect its exit and workspace before starting another Run.');
+      }
       // All launch routes reserve the worktree with this durable insert.
-      const run = store.startRun(taskId, provider, model, objective, capabilities, repo, startedBy, requested, execution);
+      const run = store.startRun(taskId, provider, model, objective, capabilities, repo, startedBy, requested, execution, replacement?.previousRunId);
       const token = randomBytes(32).toString('hex');
       let endRequested;
       const end = new Promise(resolve => { endRequested = resolve; });
-      const job = { active: true, repo, worker: null, done: null, interactive, ready: false, phase: 'starting',
+      const job = { active: true, taskId, repo, worker: null, done: null, interactive, ready: false, phase: 'starting',
         endRequested, live: liveActivity(), inputPending: false,
         observation: { source: 'runtime_events_in_memory', toolCalls: 0, toolNames: [], checkpointRead: null, agentEnd: false } };
       job.capabilities = capabilities;
-      if (wakeOnPeer) job.peer = peerWake(store, run.id, job);
+      if (interactive) {
+        job.goal = runGoal(store, run, job);
+        job.turns = interactiveTurns(store, run.id, job, wakeOnPeer);
+      }
       jobs.set(run.id, job); tokens.set(token, run);
       job.done = (async () => {
         let error, settingsFailed = false, settingsFailure, stage = 'runtime startup', exit = { code: null };
@@ -185,6 +225,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             onEvent(event) {
               if (event.type === 'threshold_capabilities_reset' && (job.capModified || job.capChanging)) {
                 job.capUnconfirmed = true;
+                job.goal?.pause('capability_unconfirmed', 'Pi replaced its extension runtime.');
                 job.observation.capabilityState = 'unconfirmed';
                 job.live.add('error', { text: 'Pi replaced its extension runtime; live capability state is unconfirmed. Inspect before stopping this worker.' });
               }
@@ -206,12 +247,14 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
                   error ??= 'Pi reported model turn aborted; inspect project state before continuing';
                 job.phase = interactive ? 'waiting for input' : 'settled';
                 if (!interactive) job.ready = false;
-                if (event.aborted) job.peer?.pause();
-                job.peer?.schedule();
+                if (event.aborted) {
+                  job.turns?.pausePeers(); job.goal?.pause('turn_aborted', 'Pi reported an aborted turn.');
+                } else job.goal?.settle(job.turns.peerAvailable());
+                job.turns?.schedule();
               }
               if (event.type === 'queue_update') {
                 job.queued = (event.steering?.length ?? 0) + (event.followUp?.length ?? 0);
-                job.peer?.schedule();
+                job.turns?.schedule();
               }
               if (event.type === 'tool_execution_start') {
                 job.observation.toolCalls++;
@@ -221,9 +264,12 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
               if (event.type === 'tool_execution_end' && event.toolName === 'read_task' && !event.isError)
                 job.observation.checkpointRead = event.result?.details?.checkpoint?.id ?? null;
               if (event.type === 'agent_end') job.observation.agentEnd = true;
+              if (event.type === 'message_end' && event.message?.stopReason === 'length')
+                job.goal?.pause('limit_reached', 'Pi reached the output limit.');
               if (event.type === 'message_end' && ['error', 'aborted'].includes(event.message?.stopReason)
                 && !cleanupAbort) {
-                job.peer?.pause();
+                job.turns?.pausePeers();
+                job.goal?.pause('model_'+event.message.stopReason, runtimeError(event.message.errorMessage));
                 error ??= `Pi reported model turn ${event.message.stopReason}: ${runtimeError(event.message.errorMessage)}; inspect project state before continuing`;
               }
             } });
@@ -269,9 +315,10 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           if (!job.cancelled) error ??= `${stage}: ${reason}. ${caught.code === 'THRESHOLD_TURN_TIMEOUT' ? 'Choose --turn-timeout SECONDS on a new background Run if more time is needed.' : stage === 'runtime startup' ? 'Check Pi installation and agent-dir.' : stage === 'capability catalog loading' ? 'Check selected skill/extension paths and compatibility.' : 'Check provider/model configuration and runtime availability.'} Re-observe project state before continuing.`;
         } finally {
           job.ready = false; job.stopping = true;
+          job.goal?.pause('worker_exit', 'The worker is ending.');
           if (job.worker) {
             exit = await job.worker.stop();
-            await job.peer?.draining();
+            await job.turns?.draining();
             if (exit.forced || exit.partialFrame || exit.code !== 0) error ??= 'Pi exit was abnormal; descendant/effect state is not established';
           }
           if (job.stopReason && !job.stopReason.endsWith('_idle') && job.stopReason !== 'timeout')
@@ -309,6 +356,23 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
         if (path.startsWith('/agent/')) {
           const run = tokens.get(req.headers.authorization?.replace(/^Bearer /, ''));
           if (!run) throw problem(401, 'Active run credential required');
+          if (method === 'GET' && path === '/agent/task-instructions') {
+            const { revision, instructions } = store.task(run.task_id);
+            return reply(200, { revision, instructions, plan: store.plans.current(run.task_id), goalTurnId: jobs.get(run.id)?.goal?.turnId() ?? null });
+          }
+          if (method === 'POST' && path === '/agent/goal/report') {
+            const { turnId, outcome, note, taskRevision } = await body(req);
+            const goal = jobs.get(run.id)?.goal;
+            if (!goal) throw problem(409, 'No active goal turn for this Run.');
+            return reply(200, goal.report(turnId, outcome, note, taskRevision));
+          }
+          if (method === 'POST' && path === '/agent/task/plan') {
+            const data = await body(req);
+            if (!jobs.get(run.id)?.active || jobs.get(run.id).cancelled) throw problem(409, 'This Run is stopping or ended.');
+            const proposal = store.plans.propose(run.task_id, run.id, data);
+            jobs.get(run.id).goal?.pause('plan_selection_required', 'Plan options are ready for the operator to choose.');
+            return reply(200, proposal);
+          }
           if (method === 'GET' && path === '/agent/task') return reply(200, { ...context(run.task_id, run.workspace_path), currentRun: store.run(run.id) });
           if (method === 'GET' && path === '/agent/project/board') {
             const taskId = requestUrl.searchParams.get('taskId');
@@ -347,10 +411,14 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             const data = await body(req);
             return reply(201, store.checkpoint(run.task_id, run.id, text(data.summary, 'summary'), observeGit(jobs.get(run.id).repo)));
           }
-          if (method === 'POST' && path === '/agent/fake-deploy') return reply(200, store.fakeDeploy(run.task_id, target((await body(req)).target)));
+          if (method === 'POST' && path === '/agent/fake-deploy') {
+            const result = store.fakeDeploy(run.task_id, target((await body(req)).target));
+            if (result.block) jobs.get(run.id)?.goal?.pause(result.status === 'ASK' ? 'approval_required' : 'denied', result.block.reason);
+            return reply(200, result);
+          }
           if (method === 'POST' && path === '/agent/task/status') {
             const data = await body(req);
-            return reply(200, store.updateTaskStatus(run.task_id, taskStatus(data.status), text(data.note, 'note', 3000), run.id));
+            return reply(200, assessTask(run.task_id, data, run.id));
           }
           throw problem(404, 'Agent route not found');
         }
@@ -397,8 +465,26 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           if (!store.project(text(data.projectId, 'projectId'))) throw problem(404, 'Project not found');
           return reply(201, store.createTask(data.projectId, text(data.title, 'title', 300), text(data.instructions, 'instructions')));
         }
-        const taskRoute = path.match(/^\/tasks\/([^/]+)(\/(?:runs|status|messages))?$/);
+        const taskRoute = path.match(/^\/tasks\/([^/]+)(\/(?:runs|status|messages|revisions|plan))?$/);
         if (taskRoute && method === 'GET' && !taskRoute[2]) return reply(200, context(taskRoute[1]));
+        if (taskRoute?.[2] === '/plan') {
+          const task = store.task(taskRoute[1]);
+          if (method === 'GET') return reply(200, { revision: task.revision, ...store.plans.review(task.id) });
+          if (method === 'POST') {
+            if (req.headers.authorization !== `Bearer ${humanKey}`) throw problem(403, 'Local operator credential required to choose a plan');
+            return reply(200, store.plans.choose(task.id, await body(req)));
+          }
+        }
+        if (taskRoute?.[2] === '/revisions') {
+          if (method === 'GET') return reply(200, { revisions: store.taskRevisions(taskRoute[1],
+            pageNumber(requestUrl.searchParams.get('after'), 0, 0, Number.MAX_SAFE_INTEGER), pageNumber(requestUrl.searchParams.get('limit'), 10, 1, 20)) });
+          if (method === 'POST') {
+            if (req.headers.authorization !== `Bearer ${humanKey}`) throw problem(403, 'Local operator credential required');
+            const data = await body(req);
+            if (!Number.isSafeInteger(data.expectedRevision) || data.expectedRevision < 1) throw problem(400, 'A positive expectedRevision is required');
+            return reply(200, store.reviseTask(taskRoute[1], data.expectedRevision, text(data.instructions, 'instructions')));
+          }
+        }
         if (taskRoute?.[2] === '/messages') {
           const run = tokens.get(req.headers.authorization?.replace(/^Bearer /, ''));
           if (run) sameProjectTask(run, taskRoute[1]);
@@ -410,7 +496,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           // Local clients can update ordinary project state; an Agent credential keeps its real source.
           const run = tokens.get(req.headers.authorization?.replace(/^Bearer /, ''));
           if (run && run.task_id !== taskRoute[1]) throw problem(403, 'Run credential belongs to another task');
-          return reply(200, store.updateTaskStatus(taskRoute[1], taskStatus(data.status), text(data.note, 'note', 3000), run?.id));
+          return reply(200, assessTask(taskRoute[1], data, run?.id));
         }
         if (taskRoute?.[2] === '/runs' && method === 'POST') {
           const data = await body(req);
@@ -419,10 +505,37 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           return reply(202, await launch(taskRoute[1], text(data.provider, 'provider', 100), text(data.model, 'model', 200),
             data.objective === undefined ? null : text(data.objective, 'objective', 6000), data.skills, data.extensions, data.workspacePath, run?.id, data.interactive, data.modelSettings, data.turnTimeoutSeconds, data.mcp, data.wakeOnPeer));
         }
-        const runRoute = path.match(/^\/runs\/([^/]+)(\/(?:stop|live|input|recover|capabilities))?$/);
+        const runRoute = path.match(/^\/runs\/([^/]+)(\/(?:stop|live|input|recover|capabilities|fresh|goal))?$/);
         if (runRoute) {
           const run = store.run(runRoute[1]), job = jobs.get(runRoute[1]);
           if (!run) throw problem(404, 'Run not found');
+          if (runRoute[2] === '/goal') {
+            if (method === 'GET') return reply(200, run.execution?.goal ?? { status: 'off', turns: 0 });
+            if (method === 'POST') {
+              if (req.headers.authorization !== `Bearer ${humanKey}`) throw problem(403, 'Local operator credential required to control goal mode.');
+              const data = await body(req);
+              if (!job?.goal || !job.active || job.cancelled || job.stopping) throw problem(409, 'Goal mode requires a live interactive Run.');
+              if (data.action === 'start') return reply(200, job.goal.start());
+              if (data.action !== 'pause') throw problem(400, 'Choose start or pause.');
+              job.goal.pause('operator_paused', 'The operator paused automatic continuation.');
+              return reply(200, job.goal.status());
+            }
+          }
+          if (runRoute[2] === '/fresh') {
+            if (method === 'GET') return reply(200, freshDraft(run));
+            if (method === 'POST') {
+              if (req.headers.authorization !== `Bearer ${humanKey}`) throw problem(403, 'Local operator credential required');
+              const data = await body(req);
+              const existing = store.replacementOf(run.id);
+              if (existing) return reply(200, existing);
+              const draft = freshDraft(store.run(run.id));
+              if (data.confirmation !== draft.confirmation) throw problem(409, 'Review the current /fresh configuration before confirming.');
+              const paths = files => files.map(f => f.path);
+              return reply(202, await launch(run.task_id, draft.provider, draft.model, null, paths(draft.capabilities.skills),
+                paths(draft.capabilities.extensions), draft.workspacePath, null, true, draft.modelSettings, undefined,
+                paths(draft.capabilities.mcp), draft.wakeOnPeer, draft));
+            }
+          }
           if (runRoute[2] === '/capabilities') {
             if (method === 'GET') return reply(200, { capabilities: run.capabilities, changes: store.capabilityHistory(run.id) });
             if (method === 'POST') {
@@ -444,26 +557,30 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
               ...(job?.live.read(after) ?? { events: [], nextCursor: 0, truncated: false }) });
           }
           if (method === 'POST' && runRoute[2] === '/input') {
-            const message = text((await body(req)).message, 'message', 6000);
+            const data = await body(req);
+            const message = text(data.message, 'message', 6000);
             if (!job?.active || job.cancelled) throw problem(409, 'Run is no longer accepting input. No new Run was created.');
             if (!job.ready) throw problem(409, 'Run is still starting; wait for runtime readiness.');
             if (job.capChanging || job.capUnconfirmed) throw problem(409, 'Capability change pending or unconfirmed; inspect this Run');
             if (job.inputPending || (job.queued ?? 0) >= 16) throw problem(409, 'Run input is busy or its queue is full; wait before sending more.');
+            if (data.requireIdle === true && (!job.interactive || job.phase !== 'waiting for input' || job.awaitingStart || job.queued))
+              throw problem(409, 'Wait for an idle interactive Run to request plan options.');
+            job.goal?.pause('new_input', 'New Run input took precedence.');
             job.inputPending = true;
             if (job.interactive && job.phase === 'waiting for input') job.awaitingStart = true;
             job.live.add('input', { text: message });
             try {
               // Pi chooses idle prompt vs streaming steering at its own execution boundary.
               // This is an ordinary local client input, never a Human Decision.
-              const ack = await job.worker.request('prompt', { message, streamingBehavior: 'steer' });
+              const ack = await job.worker.request('prompt', data.requireIdle === true ? { message } : { message, streamingBehavior: 'steer' });
               if (ack?.disposition === 'handled') job.awaitingStart = false;
-              if (!tokens.has(req.headers.authorization?.replace(/^Bearer /, ''))) job.peer?.clientAccepted();
+              if (!tokens.has(req.headers.authorization?.replace(/^Bearer /, ''))) job.turns?.clientAccepted();
               job.live.add('notice', { text: 'Input accepted by Pi; acceptance does not establish processing.' });
               return reply(202, { accepted: true, processed: false, runId: run.id });
             } catch {
               job.live.add('error', { text: 'Input delivery is unconfirmed. Inspect live activity before resending.' });
               throw problem(502, 'Input delivery is unconfirmed; inspect live activity before resending.');
-            } finally { job.inputPending = false; job.peer?.schedule(); }
+            } finally { job.inputPending = false; job.turns?.schedule(); }
           }
           if (method === 'POST' && runRoute[2] === '/recover') {
             const data = await body(req);
@@ -472,7 +589,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             return reply(200, store.recoverWorkspace(run.id, text(data.note, 'recovery note', 3000)));
           }
           if (method === 'POST' && runRoute[2] === '/stop') {
-            if (job?.active) { requestEnd(job, 'client_stop'); await job.worker?.stop(); await job.done; }
+            await stopJob(job, 'client_stop');
             return reply(200, store.run(run.id));
           }
         }
@@ -496,7 +613,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
   function close() {
     return closing ??= (async () => {
       shuttingDown = true;
-      await Promise.all([...jobs.values()].filter(j => j.active).map(async j => { requestEnd(j, 'service_stop'); await j.worker?.stop(); await j.done; }));
+      await Promise.all([...jobs.values()].map(job => stopJob(job, 'service_stop')));
       await new Promise(resolve => server.close(resolve));
       store.close();
       unlinkSync(infoPath); unlinkSync(lockPath);

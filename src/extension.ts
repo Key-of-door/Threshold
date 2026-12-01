@@ -1,6 +1,7 @@
 import { Type } from 'typebox';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { runSettings, validateModelSettings } from './run-settings.mjs';
+import { goalOutcomes, goalPrompt } from './run-goal.mjs';
 
 export default function (pi: ExtensionAPI) {
   pi.on('session_start', async (_event, ctx) => {
@@ -28,8 +29,60 @@ export default function (pi: ExtensionAPI) {
     if (!response.ok) throw new Error(`Threshold technical error HTTP ${response.status}: ${data.error}`);
     return { content: [{ type: 'text' as const, text: JSON.stringify(data) }], details: data };
   }
-  pi.registerTool({ name: 'read_task', label: 'Read task', description: 'Read persistent task/status assessment, current Run objective, latest Agent checkpoint, recent runs and a fresh Git observation. Recheck relevant files and Git before continuing; checkpoint is a summary.',
-    parameters: Type.Object({}), execute: (_id, _params, signal) => call('/agent/task', signal) });
+  // This hook runs once per new agent prompt, including a peer wake. Tool loops and
+  // streaming steering within that prompt keep the same Task instructions.
+  type CurrentPlan = { id: string; status: 'active' | 'needs_review'; taskRevision: number; title: string; steps: string[]; note: string };
+  let turnTask: { revision: number; instructions: string; plan: CurrentPlan | null; goalTurnId?: string | null } | undefined;
+  pi.on('before_agent_start', async () => {
+    if (!process.env.THRESHOLD_SERVICE_URL) return;
+    const previous = turnTask;
+    try {
+      turnTask = (await call('/agent/task-instructions')).details;
+    } catch {
+      turnTask = undefined;
+      return { message: { customType: 'threshold-task', display: false, content: 'Task revision unavailable. Call read_task before continuing.' } };
+    }
+    if (!turnTask) return;
+    const updates = [];
+    if (turnTask.goalTurnId) updates.push('Goal mode is enabled for this turn. '+goalPrompt);
+    else if (previous?.goalTurnId) updates.push('This is an ordinary Run turn. Automatic goal continuation is paused.');
+    if (previous?.revision !== turnTask.revision) updates.push(`Threshold Task instructions v${turnTask.revision}${previous ? ' (previously v'+previous.revision+')' : ''}\n${turnTask.instructions}`);
+    const plan = turnTask.plan;
+    if (plan && (previous?.plan?.id !== plan.id || previous?.plan?.status !== plan.status)) {
+      updates.push(`Operator-selected Task plan (${plan.status}, based on instructions v${plan.taskRevision}). Working intent only; controlled operations require their own decisions.`,
+        ...(plan.status === 'needs_review' ? ['Recheck this plan against the revised Task before relying on it.'] : []), JSON.stringify(plan));
+    }
+    if (updates.length) return { message: { customType: 'threshold-task', display: false, content: updates.join('\n') } };
+  });
+  pi.registerTool({ name: 'read_task', label: 'Read task', description: 'Read this turn’s Task instructions, revision and operator-selected plan, current status, Run objective, latest Agent checkpoint, recent runs and a fresh Git observation. Recheck relevant files and Git before continuing; checkpoint is a summary.',
+    parameters: Type.Object({}), execute: async (_id, _params, signal) => {
+      const result = await call('/agent/task', signal);
+      if (!turnTask) {
+        const { revision, instructions } = result.details.task;
+        turnTask = { revision, instructions, plan: result.details.plan };
+      }
+      const { revision, instructions, plan } = turnTask;
+      if (result.details.task.revision === revision && result.details.plan?.id === plan?.id && result.details.plan?.status === plan?.status) return result;
+      const details = { ...result.details, plan, task: { ...result.details.task, revision, instructions } };
+      return { content: [{ type: 'text' as const, text: JSON.stringify(details) }], details };
+    } });
+  pi.registerTool({ name: 'report_goal_turn', label: 'Report goal turn outcome',
+    description: 'Use at the end of an operator-enabled goal turn. Give evidence for completion, a specific useful next step for continue, or why progress needs to pause. wait_for_peer waits for addressed evidence using the Run’s peer-wake policy. Return your reply after reporting.',
+    parameters: Type.Object({ outcome: Type.String({ enum: goalOutcomes }), note: Type.String({ minLength: 1, maxLength: 1000 }) }),
+    execute: (_id, params, signal) => {
+      if (!turnTask?.goalTurnId) throw new Error('This turn is not running in goal mode.');
+      return call('/agent/goal/report', signal, { ...params, turnId: turnTask.goalTurnId, taskRevision: turnTask.revision });
+    } });
+  pi.registerTool({ name: 'propose_task_plan', label: 'Propose Task plan options',
+    description: 'Publish two to four alternative plans for this Run’s Task. Give each a title and ordered steps. Only the operator chooses an option. After publishing, return the alternatives for review. To revise a pending proposal, supply its ID.',
+    parameters: Type.Object({
+      options: Type.Array(Type.Object({ title: Type.String({ minLength: 1, maxLength: 160 }),
+        steps: Type.Array(Type.String({ minLength: 1, maxLength: 400 }), { minItems: 1, maxItems: 8 }) }), { minItems: 2, maxItems: 4 }),
+      replaceProposalId: Type.Optional(Type.String()),
+    }), execute: (_id, params, signal) => {
+      if (!turnTask) throw new Error('Read the current Task before proposing a plan.');
+      return call('/agent/task/plan', signal, { ...params, taskRevision: turnTask.revision, expectedPlanId: turnTask.plan?.id ?? null });
+    } });
   pi.registerTool({ name: 'read_project_board', label: 'Project board', description: 'Read a compact Project view: Task assessments, unsettled/latest Runs, workspace paths, checkpoint/message previews and home-wide unsettled and historical Run counts. No separate Board status. Supply taskId for full task/checkpoint and paged messages; inspect_run or Git for another workspace reality. Summaries are claims to check.',
     parameters: Type.Object({ taskId: Type.Optional(Type.String()), after: Type.Optional(Type.Integer({ minimum: 0 })) }),
     execute: (_id, params, signal) => call(`/agent/project/board${params.taskId ? `?taskId=${encodeURIComponent(params.taskId)}&after=${params.after ?? 0}&limit=20` : ''}`, signal) });

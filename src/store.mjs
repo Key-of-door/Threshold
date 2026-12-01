@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import { taskPlans } from './task-plans.mjs';
 const now = () => new Date().toISOString();
 const unsettled = "(status IN ('starting','running') OR (status='unknown' AND workspace_recovery_json IS NULL))";
 
@@ -8,7 +9,7 @@ export function openStore(path) {
   try {
   db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
   const version = db.prepare('PRAGMA user_version').get().user_version;
-  if (version > 11) throw new Error('Database is newer than this service');
+  if (version > 13) throw new Error('Database is newer than this service');
   if (version === 0) db.exec(`BEGIN IMMEDIATE;
     CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, repo_path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
     CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL, instructions TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'in_progress');
@@ -61,6 +62,20 @@ export function openStore(path) {
       finished_at TEXT, selection_json TEXT);
     CREATE INDEX capability_changes_run ON capability_changes(run_id,status,id);
     PRAGMA user_version=11; COMMIT;`);
+  if (version < 12) db.exec(`BEGIN IMMEDIATE;
+    CREATE TABLE task_revisions (task_id TEXT NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
+      previous_instructions TEXT NOT NULL, instructions TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
+      PRIMARY KEY(task_id,revision));
+    ALTER TABLE runs ADD COLUMN fresh_from_run_id TEXT REFERENCES runs(id);
+    CREATE UNIQUE INDEX runs_fresh_from ON runs(fresh_from_run_id) WHERE fresh_from_run_id IS NOT NULL;
+    PRAGMA user_version=12; COMMIT;`);
+  if (version < 13) db.exec(`BEGIN IMMEDIATE;
+    CREATE TABLE task_plans (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), task_revision INTEGER NOT NULL,
+      run_id TEXT NOT NULL REFERENCES runs(id), status TEXT NOT NULL CHECK(status IN ('proposed','active','needs_review','superseded')),
+      options_json TEXT NOT NULL, choice INTEGER, note TEXT, created_at TEXT NOT NULL, selected_at TEXT);
+    CREATE UNIQUE INDEX plan_pending ON task_plans(task_id) WHERE status='proposed';
+    CREATE UNIQUE INDEX plan_current ON task_plans(task_id) WHERE status IN ('active','needs_review');
+    PRAGMA user_version=13; COMMIT;`);
   const effectiveCaps = db.prepare("SELECT selection_json FROM capability_changes WHERE run_id=? AND status='applied' ORDER BY id DESC LIMIT 1");
   const messageRows = 'SELECT m.*, d.target_run_id, d.reply_to_message_id, d.delivery_state FROM messages m LEFT JOIN peer_deliveries d ON d.message_id=m.id';
   const readRun = row => row ? { ...row,
@@ -68,9 +83,13 @@ export function openStore(path) {
     modelSettings: row.model_settings_json ? JSON.parse(row.model_settings_json) : null, model_settings_json: undefined,
     capabilities: JSON.parse(effectiveCaps.get(row.id)?.selection_json ?? row.capabilities_json ?? 'null'), capabilities_json: undefined,
     workspace_recovery: row.workspace_recovery_json ? JSON.parse(row.workspace_recovery_json) : null, workspace_recovery_json: undefined } : undefined;
-  db.prepare("UPDATE runs SET status='unknown', error='Service restarted without a process exit observation' WHERE status IN ('starting','running')").run();
+  db.prepare(`UPDATE runs SET status='unknown', error='Service restarted without a process exit observation',
+    execution_json=CASE WHEN json_extract(execution_json,'$.goal.status') IN ('active','waiting_for_peer')
+      THEN json_set(execution_json,'$.goal.status','paused','$.goal.reason','service_restarted','$.goal.note','Worker exit is unknown.')
+      ELSE execution_json END WHERE status IN ('starting','running')`).run();
   const requiredTask = id => {
-    const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(id);
+    const task = db.prepare(`SELECT t.*, COALESCE((SELECT MAX(revision) FROM task_revisions WHERE task_id=t.id),1) AS revision
+      FROM tasks t WHERE t.id=?`).get(id);
     if (!task) throw Object.assign(new Error('Task not found'), { status: 404 });
     return { ...task, status_update: task.status_update_json ? JSON.parse(task.status_update_json) : null, status_update_json: undefined };
   };
@@ -84,8 +103,14 @@ export function openStore(path) {
     if (project.archived_at) throw Object.assign(new Error(`Project is archived. Restore it with threshold project restore ${id} before creating Tasks or Runs.`), { status: 409 });
     return project;
   };
+  const plans = taskPlans(db, id => {
+    const task = requiredTask(id);
+    activeProject(task.project_id);
+    return task;
+  });
   return {
     db,
+    plans,
     beginCapabilityChange(runId, action, kind, path) {
       return Number(db.prepare("INSERT INTO capability_changes(run_id,action,kind,path,status,requested_at) VALUES (?,?,?,?,'unconfirmed',?)").run(runId,action,kind,path,now()).lastInsertRowid);
     },
@@ -123,6 +148,26 @@ export function openStore(path) {
       return requiredTask(task.id);
     },
     task: requiredTask,
+    reviseTask(id, expected, instructions) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const task = requiredTask(id);
+        activeProject(task.project_id);
+        if (task.revision !== expected) throw Object.assign(new Error(`Task is now v${task.revision}. Reopen /task and review the current instructions before saving.`), { status: 409 });
+        if (task.instructions !== instructions) {
+          db.prepare("INSERT INTO task_revisions VALUES (?,?,?,?,'operator',?)").run(id, expected + 1, task.instructions, instructions, now());
+          db.prepare('UPDATE tasks SET instructions=? WHERE id=?').run(instructions, id);
+          db.prepare("UPDATE task_plans SET status='needs_review' WHERE task_id=? AND status='active'").run(id);
+          db.prepare("UPDATE task_plans SET status='superseded' WHERE task_id=? AND status='proposed'").run(id);
+        }
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      return requiredTask(id);
+    },
+    taskRevisions(id, after, limit) {
+      requiredTask(id);
+      return db.prepare('SELECT * FROM task_revisions WHERE task_id=? AND revision>? ORDER BY revision LIMIT ?').all(id, after, limit);
+    },
     project: id => db.prepare('SELECT * FROM projects WHERE id=?').get(id),
     projects: () => db.prepare('SELECT * FROM projects ORDER BY created_at').all(),
     lookup(kind, prefix, projectId) {
@@ -156,7 +201,7 @@ export function openStore(path) {
     context(id) {
       const task = requiredTask(id);
       const checkpoint = db.prepare('SELECT * FROM checkpoints WHERE task_id=? ORDER BY rowid DESC LIMIT 1').get(id);
-      return { task, project: this.project(task.project_id),
+      return { task, plan: plans.current(id), pendingPlanId: plans.pendingId(id), project: this.project(task.project_id),
         checkpoint: checkpoint ? { ...checkpoint, source: 'agent_summary', git: JSON.parse(checkpoint.git_json), git_json: undefined } : null,
         recentRuns: db.prepare('SELECT * FROM runs WHERE task_id=? ORDER BY rowid DESC LIMIT 5').all(id).map(readRun),
         messageInbox: { scope: 'task', ...db.prepare('SELECT COUNT(*) AS count, COALESCE(MAX(id),0) AS latestId FROM messages WHERE task_id=?').get(id) } };
@@ -206,14 +251,15 @@ export function openStore(path) {
       db.prepare('INSERT INTO checkpoints VALUES (?,?,?,?,?,?)').run(checkpoint.id, taskId, runId, summary, JSON.stringify(git), checkpoint.created_at);
       return checkpoint;
     },
-    startRun(taskId, provider, model, objective = null, capabilities = { skills: [], extensions: [] }, workspacePath, startedBy = null, modelSettings = {}, execution = null) {
+    startRun(taskId, provider, model, objective = null, capabilities = { skills: [], extensions: [] }, workspacePath, startedBy = null, modelSettings = {}, execution = null, freshFrom = null) {
       const task = requiredTask(taskId);
       activeProject(task.project_id);
       const id = randomUUID();
-      db.prepare("INSERT INTO runs(id,task_id,provider,model,status,started_at,objective,capabilities_json,workspace_path,started_by_run_id,model_settings_json,execution_json) VALUES (?,?,?,?,'starting',?,?,?,?,?,?,?)").run(id, taskId, provider, model, now(), objective, JSON.stringify(capabilities), workspacePath ?? this.project(task.project_id).repo_path, startedBy, JSON.stringify({ requested: modelSettings, effective: null }), execution ? JSON.stringify(execution) : null);
+      db.prepare("INSERT INTO runs(id,task_id,provider,model,status,started_at,objective,capabilities_json,workspace_path,started_by_run_id,model_settings_json,execution_json,fresh_from_run_id) VALUES (?,?,?,?,'starting',?,?,?,?,?,?,?,?)").run(id, taskId, provider, model, now(), objective, JSON.stringify(capabilities), workspacePath ?? this.project(task.project_id).repo_path, startedBy, JSON.stringify({ requested: modelSettings, effective: null }), execution ? JSON.stringify(execution) : null, freshFrom);
       return this.run(id);
     },
     runCount: () => db.prepare('SELECT COUNT(*) AS n FROM runs').get().n,
+    replacementOf: id => readRun(db.prepare('SELECT * FROM runs WHERE fresh_from_run_id=?').get(id)),
     unsettledRunCount: () => db.prepare(`SELECT COUNT(*) AS n FROM runs WHERE ${unsettled}`).get().n,
     worktreeOccupied: path => !!db.prepare(`SELECT 1 FROM runs WHERE workspace_path=? AND ${unsettled} LIMIT 1`).get(path),
     recoverWorkspace(id, note) {
@@ -231,12 +277,14 @@ export function openStore(path) {
       if (!project) throw Object.assign(new Error('Project not found'), { status: 404 });
       const clip = value => value && value.slice(0, 500);
       return { project, tasks: db.prepare('SELECT id FROM tasks WHERE project_id=? ORDER BY rowid DESC').all(projectId).map(({ id }) => {
-        const { task, checkpoint, recentRuns, messageInbox } = this.context(id);
+        const { task, plan, pendingPlanId, checkpoint, recentRuns, messageInbox } = this.context(id);
         const messages = db.prepare(messageRows+' WHERE m.task_id=? ORDER BY m.id DESC LIMIT 3').all(id);
         const briefRun = run => ({ id: run.id, status: run.status, objective: clip(run.objective), workspace_path: run.workspace_path,
           started_at: run.started_at, ended_at: run.ended_at, error: run.error, started_by_run_id: run.started_by_run_id,
           workspace_recovery: run.workspace_recovery, execution: run.execution });
-        return { id, title: task.title, status: task.status, status_update: task.status_update,
+        return { id, title: task.title, revision: task.revision, instructionsPreview: clip(task.instructions), status: task.status, status_update: task.status_update,
+          plan: plan && { title: plan.title, status: plan.status, taskRevision: plan.taskRevision },
+          pendingPlanId,
           unsettledRuns: db.prepare(`SELECT * FROM runs WHERE task_id=? AND ${unsettled}`).all(id).map(readRun).map(briefRun),
           latestRun: recentRuns[0] ? briefRun(recentRuns[0]) : null,
           checkpoint: checkpoint ? { id: checkpoint.id, run_id: checkpoint.run_id, source: checkpoint.source, summary: clip(checkpoint.summary), created_at: checkpoint.created_at } : null,
@@ -249,6 +297,9 @@ export function openStore(path) {
       db.prepare('UPDATE runs SET model_settings_json=? WHERE id=?').run(JSON.stringify({ ...settings, effective }), id);
     },
     running(id, sessionId) { db.prepare("UPDATE runs SET status='running',session_id=? WHERE id=?").run(sessionId, id); },
+    saveRunGoal(id, goal) {
+      db.prepare("UPDATE runs SET execution_json=json_set(execution_json,'$.goal',json(?)) WHERE id=?").run(JSON.stringify(goal), id);
+    },
     endRun(id, exit, error, stopReason) {
       const execution = this.run(id).execution;
       db.prepare("UPDATE runs SET status='ended',ended_at=?,exit_code=?,error=?,execution_json=? WHERE id=?")

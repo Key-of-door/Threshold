@@ -8,7 +8,7 @@ MCP joins Skill and Extension as an optional Run-local file selection. In the
 guided `threshold run` flow, paste an absolute configuration file path at the MCP
 prompt, or press Enter for none. In `threshold tui`, use **New Run → MCP config
 paths**, one file per line. No installation command or global registration is
-needed. A fresh Run, including an independently started peer Run, inherits none.
+needed. Independently launched Runs start with their own selection. An explicit `/fresh` replacement shows the current selection for review and reuses it after confirmation.
 
 Scripts can repeat `--mcp PATH`. The local service API accepts `mcp: [absolutePath]`
 on both existing Run launch routes. CLI/TUI resolve relative input from their cwd

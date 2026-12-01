@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -92,6 +95,128 @@ async function fixture() {
     launch: async (interactive, workspacePath = repo) => (await call(`/tasks/${task.id}/runs`, { provider: 'fixture', model: 'fixture', interactive, workspacePath })).data,
   };
 }
+
+test('goal controls belong to the operator and only the current Run turn can request continuation', async () => {
+  const f = await fixture(), key = readFileSync(join(f.home, 'human.key'), 'utf8').trim();
+  try {
+    const run = await f.launch(true), peer = await f.launch(false, f.other);
+    const [worker, reviewer] = f.workers;
+    const token = worker.env.THRESHOLD_RUN_TOKEN, peerToken = reviewer.env.THRESHOLD_RUN_TOKEN;
+    const path = '/runs/'+run.id, status = async () => (await f.call(path+'/goal')).data;
+    const control = action => f.call(path+'/goal', { action }, key);
+    const report = (turnId, outcome, note, sender = token) => f.call('/agent/goal/report', { turnId, outcome, note }, sender);
+    const activate = async () => {
+      const count = worker.inputs.length;
+      assert.equal((await control('start')).status, 200);
+      for (let i = 0; i < 100 && worker.inputs.length === count; i++) await delay(5);
+      assert.equal(worker.inputs.length, count+1);
+      assert.equal(worker.inputs.at(-1).streamingBehavior, undefined);
+      const { goalTurnId } = (await f.call('/agent/task-instructions', undefined, token)).data;
+      assert.ok(goalTurnId);
+      return goalTurnId;
+    };
+    assert.equal((await control('start')).status, 409);
+    assert.equal((await f.call('/runs/'+peer.id+'/goal', { action: 'start' }, key)).status, 409);
+    assert.equal((await f.call(path+'/goal', { action: 'start' }, token)).status, 403);
+    worker.settle();
+    const first = await activate();
+    assert.equal((await control('start')).data.turns, 1);
+    assert.equal((await report(first, 'continue', 'Next step', peerToken)).status, 409);
+    assert.equal((await report(first, 'continue', '')).status, 400);
+    assert.equal((await report(first, 'continue', 'Verify the change.')).status, 200);
+    assert.equal((await control('pause')).data.reason, 'operator_paused');
+    assert.equal((await report(first, 'continue', 'Too late')).status, 409);
+    worker.settle();
+    assert.equal((await status()).reason, 'operator_paused');
+
+    const second = await activate();
+    assert.notEqual(second, first);
+    assert.equal((await report(first, 'completed', 'Old decision.')).status, 409);
+    assert.equal((await f.call(path+'/input', { message: 'Inspect this first.' })).status, 202);
+    assert.equal(worker.inputs.at(-1).streamingBehavior, 'steer');
+    assert.equal((await report(second, 'continue', 'Late decision.')).status, 409);
+    worker.settle();
+    assert.equal((await status()).reason, 'new_input');
+
+    const waiting = await activate();
+    await report(waiting, 'wait_for_peer', 'Need evidence.');
+    worker.settle();
+    assert.equal((await status()).reason, 'peer_wake_unavailable');
+    await activate();
+    assert.equal((await f.call('/agent/fake-deploy', { target: 'preview' }, token)).data.status, 'ASK');
+    assert.equal((await status()).reason, 'approval_required');
+    assert.deepEqual((await f.call('/tasks/'+f.task.id)).data.controlled, { decisions: [], results: [] });
+    worker.settle();
+    const last = await activate();
+    await report(last, 'continue', 'Check the last fixture.');
+    await f.call('/agent/task/status', { status: 'done', note: 'Reviewed the whole Task.' }, peerToken);
+    worker.settle(); await delay(10);
+    assert.equal((await status()).reason, 'task_done');
+    assert.equal((await control('start')).status, 409);
+    assert.equal(worker.inputs.length, 6);
+  } finally { await f.close(); }
+});
+
+test('a goal completion is checked against the observed revision and actual settled outcome', async () => {
+  const f = await fixture(), key = readFileSync(join(f.home, 'human.key'), 'utf8').trim();
+  try {
+    const run = await f.launch(true), worker = f.workers[0], token = worker.env.THRESHOLD_RUN_TOKEN;
+    const path = '/runs/'+run.id+'/goal', revisions = '/tasks/'+f.task.id+'/revisions';
+    worker.settle();
+    for (const reason of ['criteria_changed', 'limit_reached', 'model_error']) {
+      assert.equal((await f.call(path, { action: 'start' }, key)).status, 200);
+      let turn;
+      for (let i = 0; i < 100; i++) {
+        turn = (await f.call('/agent/task-instructions', undefined, token)).data;
+        if (turn.goalTurnId) break;
+        await delay(5);
+      }
+      const report = { turnId: turn.goalTurnId, taskRevision: turn.revision, outcome: 'completed', note: 'Checked this revision.' };
+      assert.equal((await f.call('/agent/goal/report', report, token)).status, 200);
+      if (reason === 'criteria_changed') {
+        assert.equal((await f.call(revisions, { expectedRevision: turn.revision, instructions: 'Require a second check.' }, key)).status, 200);
+      } else {
+        worker.onEvent({ type: 'message_end', message: { role: 'assistant', content: [],
+          stopReason: reason === 'limit_reached' ? 'length' : 'error', errorMessage: '429' } });
+      }
+      worker.settle();
+      const saved = (await f.call(path)).data;
+      assert.deepEqual([saved.status, saved.turns, saved.reason], ['paused', 1, reason]);
+    }
+    assert.equal(worker.inputs.length, 3);
+  } finally { await f.close(); }
+});
+
+test('attached CLI accepts /goal, /goal status, /pause and /stop independently of chat input', async () => {
+  const f = await fixture(), input = new PassThrough(); input.isTTY = true;
+  const key = readFileSync(join(f.home, 'human.key'), 'utf8').trim();
+  let attached, output = '';
+  const seen = async text => {
+    for (let i = 0; i < 300; i++) { if (output.includes(text)) return; await delay(10); }
+    assert.fail('Missing attached output: '+text);
+  };
+  try {
+    const run = await f.launch(true), worker = f.workers[0];
+    worker.settle();
+    attached = attachRun({ id: run.id, input, output: { write: text => { output += text; } }, options: { tty: true, ascii: true },
+      call: async (path, data, human) => {
+        const response = await f.call(path, data, human ? key : undefined);
+        if (response.status >= 400) throw new Error(response.data.error);
+        return response.data;
+      } });
+    await seen('/detach');
+    input.write('/goal status\n'); await seen('Goal off');
+    input.write('/goal invalid\n'); await seen('Use /goal, /goal status, /pause or /stop.');
+    input.write('/goal\n'); await seen('Goal active');
+    for (let i = 0; i < 100 && !worker.inputs.length; i++) await delay(5);
+    input.write('/pause\n'); await seen('operator paused');
+    assert.equal(worker.stopped, false); worker.settle();
+    input.write('/stop\n'); await attached;
+    assert.equal(worker.inputs.length, 1); assert.ok(worker.stopped);
+    const result = (await f.call('/runs/'+run.id)).data;
+    assert.equal(result.execution.goal.reason, 'operator_paused'); assert.equal(result.execution.stopReason, 'client_stop_idle');
+  } finally { input.end(); await attached; await f.close(); }
+});
 
 test('peer batches wait for settlement, preserve sender identity, and fit a three-wake budget', async () => {
   const f = await fixture();
@@ -267,6 +392,93 @@ test('attach does not change background lifetime; live data disappears on restar
     assert.notEqual(a.id, b.id); assert.notEqual(a.session_id, (await f.call(`/runs/${b.id}`)).data.session_id);
     assert.doesNotMatch(f.workers[1].initial, /temporary-secret/);
     assert.doesNotMatch(JSON.stringify((await f.call(`/tasks/${f.task.id}`)).data), /temporary-secret/);
+  } finally { await f.close(); }
+});
+
+test('attached CLI edits reviewed instructions and follows only an explicitly confirmed replacement', async () => {
+  const f = await fixture(), input = new PassThrough(); input.isTTY = true;
+  const key = readFileSync(join(f.home, 'human.key'), 'utf8').trim();
+  let output = '', attached;
+  async function seen(text) {
+    for (let i = 0; i < 300; i++) { if (output.includes(text)) return; await delay(10); }
+    assert.fail('Missing attached output: '+text);
+  }
+  try {
+    const run = await f.launch(true);
+    f.workers[0].settle();
+    const revisions = `/tasks/${f.task.id}/revisions`, fresh = `/runs/${run.id}/fresh`;
+    const token = f.workers[0].env.THRESHOLD_RUN_TOKEN;
+    assert.equal((await f.call(revisions, { expectedRevision: 1, instructions: 'spoof' }, token)).status, 403);
+    assert.equal((await f.call(fresh, {}, token)).status, 403);
+    attached = attachRun({ id: run.id, input, output: { write: text => { output += text; } }, options: { tty: true, ascii: true },
+      call: async (path, data, human) => {
+        const response = await f.call(path, data, human ? key : undefined);
+        if (response.status >= 400) throw new Error(response.data.error);
+        return response.data;
+      } });
+    await seen('/detach'); input.write('/task\n'); await seen('/task set TEXT');
+    input.write('/task set Require a regression test.\n'); await seen('saved / v2');
+    const options = [{ title: 'Patch', steps: ['Fix'] }, { title: 'Test first', steps: ['Add a test', 'Fix'] }];
+    const proposal = await f.call('/agent/task/plan', { taskRevision: 2, options }, token);
+    assert.equal(proposal.status, 200);
+    input.write('/plan\n'); await seen(proposal.data.id);
+    input.write('/plan choose B Preserve the API.\n'); await seen('Selected Task plan: Test first');
+    assert.equal((await f.call(`/tasks/${f.task.id}/plan`)).data.current.note, 'Preserve the API.');
+    input.write('/fresh confirm\n'); await seen('Review /fresh first');
+    input.write('/fresh\n'); await seen('Use /fresh confirm');
+    assert.equal(f.workers[0].stopped, false);
+    input.write('/fresh confirm\n');
+    const nextId = await attached;
+    assert.ok(nextId); assert.notEqual(nextId, run.id);
+    assert.match(output, new RegExp('New Run: '+nextId));
+    assert.equal((await f.call(`/runs/${nextId}`)).data.task_id, f.task.id);
+    assert.equal((await f.call(revisions)).data.revisions[0].instructions, 'Require a regression test.');
+    assert.deepEqual(f.workers[0].inputs, []);
+  } finally { input.end(); await attached; await f.close(); }
+});
+
+test('plan options bind to their Task and revision, survive producer exit and reject stale or unauthorized choices', async () => {
+  const f = await fixture(), key = readFileSync(join(f.home, 'human.key'), 'utf8').trim();
+  const route = `/tasks/${f.task.id}/plan`, revisions = `/tasks/${f.task.id}/revisions`;
+  const other = (await f.call('/tasks', { projectId: f.project.id, title: 'Other', instructions: 'Other criteria' })).data;
+  const options = [{ title: 'One', steps: ['Test'] }, { title: 'Two', steps: ['Review'] }];
+  try {
+    const run = await f.launch(true), token = f.workers[0].env.THRESHOLD_RUN_TOKEN;
+    const propose = args => f.call('/agent/task/plan', { taskRevision: 1, options, ...args }, token);
+    assert.equal((await f.call('/agent/task/plan', { taskRevision: 1, options }, key)).status, 401);
+    assert.equal((await propose({ options: [] })).status, 400);
+    const first = (await propose({ taskId: other.id })).data;
+    assert.equal((await f.call(`/tasks/${other.id}/plan`)).data.proposal, null);
+    assert.equal((await propose({})).data.id, first.id);
+    assert.equal((await propose({ options: options.toReversed() })).status, 409);
+    const second = (await propose({ options: options.toReversed(), replaceProposalId: first.id })).data;
+    const choose = { proposalId: second.id, choice: 'B' };
+    assert.equal((await f.call(route, choose, token)).status, 403);
+    assert.equal((await f.call(route, { ...choose, proposalId: first.id }, key)).status, 409);
+    assert.equal((await f.call(`/tasks/${other.id}/plan`, choose, key)).status, 409);
+    assert.equal((await f.call(route, { ...choose, choice: 'D' }, key)).status, 400);
+    const selected = (await f.call(route, choose, key)).data;
+    assert.equal(selected.title, 'One');
+    assert.deepEqual((await f.call(route, choose, key)).data, selected);
+    assert.equal((await f.call(route, { ...choose, choice: 'A' }, key)).status, 409);
+    assert.equal((await propose({})).status, 409);
+    const pending = (await propose({ expectedPlanId: selected.id })).data;
+    assert.equal((await f.call(route)).data.current.id, selected.id);
+    await f.call(revisions, { expectedRevision: 1, instructions: f.task.instructions }, key);
+    assert.equal((await f.call(route)).data.current.status, 'active');
+    await f.call(revisions, { expectedRevision: 1, instructions: 'New criteria' }, key);
+    assert.equal((await f.call(route)).data.proposal, null);
+    assert.equal((await f.call(route, { proposalId: pending.id, choice: 'A' }, key)).status, 409);
+    assert.equal((await propose({ expectedPlanId: selected.id })).status, 409);
+    const revised = (await propose({ taskRevision: 2, expectedPlanId: selected.id })).data;
+    f.workers[0].settle(); await f.call(`/runs/${run.id}/stop`, {});
+    const cli = ['task', 'plan', '--home', f.home, '--task', f.task.id, '--json'];
+    const taskPlan = async (...flags) => JSON.parse((await promisify(execFile)(process.execPath,
+      [fileURLToPath(new URL('../src/cli.mjs', import.meta.url)), ...cli, ...flags], { windowsHide: true })).stdout);
+    assert.equal((await taskPlan()).proposal.id, revised.id);
+    const replacement = (await taskPlan('--proposal', revised.id, '--choice', 'A')).current;
+    assert.equal(replacement.status, 'active'); assert.equal(replacement.taskRevision, 2);
+    assert.deepEqual((await f.call(`/tasks/${f.task.id}`)).data.controlled.decisions, []);
   } finally { await f.close(); }
 });
 
