@@ -12,6 +12,7 @@ import { runtimeError } from './runtime-error.mjs';
 import { runSettings, validateModelSettings, observedModelSettings } from './run-settings.mjs';
 import { executionSettings, defaultTurnTimeoutSeconds } from './execution.mjs';
 import { interactiveTurns } from './interactive-turns.mjs';
+import { evidenceRecorder, peerStatus, runSignals } from './run-signals.mjs';
 import { runGoal } from './run-goal.mjs';
 
 const problem = (status, message) => Object.assign(new Error(message), { status });
@@ -140,7 +141,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
     const resources = () => ({ ...runCounts(), scope: 'all Runs in this service home, including history', defaultTurnTimeoutSeconds,
       // Legacy JSON fields: null indicates that no limit applies.
       maxParallelRuns: null, maxRuns: null, remainingStarts: null });
-    const board = projectId => ({ ...store.board(projectId), resources: resources() });
+    const board = (projectId, query) => ({ ...store.board(projectId, query), resources: resources() });
     const sameProjectTask = (run, taskId) => {
       if (store.task(taskId).project_id !== store.task(run.task_id).project_id) throw problem(403, 'Task belongs to another Project');
       return taskId;
@@ -164,16 +165,26 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
       const task = store.task(run.task_id);
       const draft = { previousRunId: run.id, taskId: task.id, taskTitle: task.title, revision: task.revision,
         provider: run.provider, model: run.model, modelSettings: run.modelSettings.requested, workspacePath: run.workspace_path,
-        wakeOnPeer: Boolean(run.execution.wakeOnPeer), capabilities: run.capabilities };
+        wakeOnPeer: Boolean(run.execution.wakeOnPeer), peerWakeLimit: run.execution.peerWakeLimit, capabilities: run.capabilities };
       return { ...draft, confirmation: createHash('sha256').update(JSON.stringify(draft)).digest('hex') };
     }
-    async function launch(taskId, provider, model, objective, skills, extensions, workspace, startedBy = null, interactive = false, settings, turnTimeoutSeconds, mcp, wakeOnPeer = false, replacement) {
+    // Actor and reviewed replacement are service-derived, never launch payload fields.
+    async function launch(taskId, { provider, model, objective = null, skills, extensions, workspacePath: workspace,
+      interactive = false, modelSettings: settings, turnTimeoutSeconds, mcp, wakeOnPeer = false,
+      peerWakeLimit, notifyOnEnd = false }, startedBy = null, replacement) {
       if (typeof interactive !== 'boolean') throw problem(400, 'interactive must be a boolean');
       if (typeof wakeOnPeer !== 'boolean' || (wakeOnPeer && (!interactive || startedBy)))
         throw problem(400, 'wakeOnPeer requires a client-started interactive Run');
       let requested, execution;
       try { requested = runSettings(settings); execution = executionSettings(interactive, turnTimeoutSeconds); } catch (error) { throw problem(400, error.message); }
+      if (peerWakeLimit !== undefined && (!wakeOnPeer || !Number.isSafeInteger(peerWakeLimit) || peerWakeLimit < 1))
+        throw problem(400, 'peerWakeLimit requires wakeOnPeer and a positive integer');
+      if (typeof notifyOnEnd !== 'boolean' || (notifyOnEnd && (!startedBy || interactive ||
+          !jobs.get(startedBy)?.active || jobs.get(startedBy).stopping || !store.run(startedBy)?.execution?.wakeOnPeer)))
+        throw problem(400, 'notifyOnEnd requires an interactive starter with wakeOnPeer enabled');
+      if (notifyOnEnd) execution.notifyOnEnd = true;
       if (wakeOnPeer) execution.wakeOnPeer = true;
+      if (peerWakeLimit !== undefined) execution.peerWakeLimit = peerWakeLimit;
       const project = store.project(store.task(taskId).project_id);
       if (project.archived_at) throw problem(409, `Project is archived. Run threshold project restore ${project.id} before starting new work.`);
       // A selected Pi extension may register its own provider/auth at startup.
@@ -182,6 +193,8 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
         try { validateModelSettings(await checkModel(agentDir, provider, model), requested, join(agentDir, 'models.json')); }
         catch (error) { throw problem(400, error.message); }
       }
+      if (notifyOnEnd && (!jobs.get(startedBy)?.active || jobs.get(startedBy).cancelled || jobs.get(startedBy).stopping))
+        throw problem(409, 'The starter is stopping or already ended.');
       // Worktree checks and insertion below stay synchronous after model preflight.
       const state = store.context(taskId);
       let repo;
@@ -209,12 +222,12 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
       let endRequested;
       const end = new Promise(resolve => { endRequested = resolve; });
       const job = { active: true, taskId, repo, worker: null, done: null, interactive, ready: false, phase: 'starting',
-        endRequested, live: liveActivity(), inputPending: false,
+        endRequested, recorder: evidenceRecorder(repo), live: liveActivity(), inputPending: false,
         observation: { source: 'runtime_events_in_memory', toolCalls: 0, toolNames: [], checkpointRead: null, agentEnd: false } };
       job.capabilities = capabilities;
       if (interactive) {
         job.goal = runGoal(store, run, job);
-        job.turns = interactiveTurns(store, run.id, job, wakeOnPeer);
+        job.turns = interactiveTurns(store, run.id, job, wakeOnPeer, peerWakeLimit);
       }
       jobs.set(run.id, job); tokens.set(token, run);
       job.done = (async () => {
@@ -239,6 +252,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
               if (event.type === 'extension_error' && event.event === 'session_start') settingsFailed = true;
               const cleanupAbort = event.type === 'message_end' && event.message?.stopReason === 'aborted' && (job.cancelled || job.stopping);
               // Retain any public partial reply, but do not render our own cleanup as a new model failure.
+              if (!cleanupAbort) job.recorder.observe(event);
               job.live.observe(cleanupAbort ? { ...event, message: { ...event.message, stopReason: undefined } } : event);
               if (event.type === 'agent_start' && !job.cancelled) { job.awaitingStart = false; job.phase = 'working'; }
               if (event.type === 'agent_settled' && !job.cancelled) {
@@ -248,7 +262,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
                 job.phase = interactive ? 'waiting for input' : 'settled';
                 if (!interactive) job.ready = false;
                 if (event.aborted) {
-                  job.turns?.pausePeers(); job.goal?.pause('turn_aborted', 'Pi reported an aborted turn.');
+                  job.turns?.pausePeers('turn_aborted'); job.goal?.pause('turn_aborted', 'Pi reported an aborted turn.');
                 } else job.goal?.settle(job.turns.peerAvailable());
                 job.turns?.schedule();
               }
@@ -268,7 +282,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
                 job.goal?.pause('limit_reached', 'Pi reached the output limit.');
               if (event.type === 'message_end' && ['error', 'aborted'].includes(event.message?.stopReason)
                 && !cleanupAbort) {
-                job.turns?.pausePeers();
+                job.turns?.pausePeers('model_'+event.message.stopReason);
                 job.goal?.pause('model_'+event.message.stopReason, runtimeError(event.message.errorMessage));
                 error ??= `Pi reported model turn ${event.message.stopReason}: ${runtimeError(event.message.errorMessage)}; inspect project state before continuing`;
               }
@@ -323,9 +337,10 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           }
           if (job.stopReason && !job.stopReason.endsWith('_idle') && job.stopReason !== 'timeout')
             error ??= `Run interrupted by ${job.stopReason === 'client_stop' ? 'client stop' : 'service shutdown'} while not idle; inspect workspace before continuing`;
-          store.endRun(run.id, exit, error, job.stopReason);
+          store.endRun(run.id, exit, error, job.stopReason, job.recorder.snapshot(job.observation.toolCalls, true));
           job.active = false; tokens.delete(token);
           job.phase = 'ended';
+          if (notifyOnEnd && !shuttingDown) jobs.get(startedBy)?.turns?.schedule();
           // Bound transient runtime metadata; durable Run rows remain available in SQLite.
           if (jobs.size > 64) for (const [id, old] of jobs) { if (!old.active && id !== run.id) { jobs.delete(id); break; } }
         }
@@ -349,6 +364,9 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
         if (!req.url.startsWith('/') || req.url.startsWith('//')) throw problem(400, 'Use a local relative request path');
         const requestUrl = new URL(req.url, 'http://localhost');
         const path = requestUrl.pathname;
+        const readCheckpoints = taskId => store.readCheckpoints(taskId, {
+          id: requestUrl.searchParams.get('id'), before: requestUrl.searchParams.get('before'),
+          limit: pageNumber(requestUrl.searchParams.get('limit'), 10, 1, 20) });
         const readMessages = taskId => store.readMessages(taskId,
           pageNumber(requestUrl.searchParams.get('after'), 0, 0, Number.MAX_SAFE_INTEGER),
           pageNumber(requestUrl.searchParams.get('limit'), 10, 1, 20));
@@ -377,10 +395,11 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           if (method === 'GET' && path === '/agent/project/board') {
             const taskId = requestUrl.searchParams.get('taskId');
             if (taskId) {
+              if (['view','taskIds','since'].some(k => requestUrl.searchParams.has(k))) throw problem(400, 'Read a Task or a Board, not both.');
               sameProjectTask(run, taskId);
               return reply(200, { ...context(taskId, taskId === run.task_id ? run.workspace_path : undefined), messages: readMessages(taskId) });
             }
-            return reply(200, board(store.task(run.task_id).project_id));
+            return reply(200, board(store.task(run.task_id).project_id, requestUrl.searchParams));
           }
           if (method === 'POST' && path === '/agent/project/tasks') {
             const data = await body(req);
@@ -389,16 +408,17 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           if (method === 'POST' && path === '/agent/project/runs') {
             const data = await body(req);
             const taskId = sameProjectTask(run, text(data.taskId, 'taskId'));
-            return reply(202, await launch(taskId, data.provider === undefined ? run.provider : text(data.provider, 'provider', 100),
-              data.model === undefined ? run.model : text(data.model, 'model', 200),
-              text(data.objective, 'objective', 6000), data.skills, data.extensions, text(data.workspacePath, 'workspacePath'), run.id, false, data.modelSettings, data.turnTimeoutSeconds, data.mcp, data.wakeOnPeer));
+            return reply(202, await launch(taskId, { ...data, interactive: false,
+              provider: data.provider === undefined ? run.provider : text(data.provider, 'provider', 100),
+              model: data.model === undefined ? run.model : text(data.model, 'model', 200),
+              objective: text(data.objective, 'objective', 6000), workspacePath: text(data.workspacePath, 'workspacePath') }, run.id));
           }
           const projectRun = path.match(/^\/agent\/project\/runs\/([^/]+)$/);
           if (method === 'GET' && projectRun) {
             const selected = store.run(projectRun[1]);
             if (!selected) throw problem(404, 'Run not found');
             sameProjectTask(run, selected.task_id);
-            return reply(200, { ...selected, currentGit: { ...observeGit(selected.workspace_path), workspace_path: selected.workspace_path }, runtimeObservation: jobs.get(selected.id)?.observation });
+            return reply(200, { ...selected, ...runSignals(store, selected, jobs.get(selected.id)), currentGit: { ...observeGit(selected.workspace_path), workspace_path: selected.workspace_path }, runtimeObservation: jobs.get(selected.id)?.observation });
           }
           if (path === '/agent/messages' && method === 'GET') return reply(200, readMessages(run.task_id));
           if (path === '/agent/messages' && method === 'POST') {
@@ -407,6 +427,10 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             const taskId = sameProjectTask(run, data.taskId === undefined ? recipient?.task_id ?? run.task_id : text(data.taskId, 'taskId', 36));
             return reply(201, sendMessage(taskId, data, run));
           }
+          if (method === 'GET' && path === '/agent/checkpoints')
+            return reply(200, readCheckpoints(sameProjectTask(run, requestUrl.searchParams.get('taskId') ?? run.task_id)));
+          if (method === 'GET' && path === '/agent/run-signals')
+            return reply(200, runSignals(store, store.run(run.id), jobs.get(run.id)));
           if (method === 'POST' && path === '/agent/checkpoints') {
             const data = await body(req);
             return reply(201, store.checkpoint(run.task_id, run.id, text(data.summary, 'summary'), observeGit(jobs.get(run.id).repo)));
@@ -446,7 +470,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           return reply(200, store.lookup(kind, prefix.toLowerCase(), projectId));
         }
         const projectBoard = path.match(/^\/projects\/([^/]+)\/board$/);
-        if (method === 'GET' && projectBoard) return reply(200, board(projectBoard[1]));
+        if (method === 'GET' && projectBoard) return reply(200, board(projectBoard[1], requestUrl.searchParams));
         const projectArchive = path.match(/^\/projects\/([^/]+)\/(archive|restore)$/);
         if (method === 'POST' && projectArchive) {
           await body(req);
@@ -465,8 +489,9 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           if (!store.project(text(data.projectId, 'projectId'))) throw problem(404, 'Project not found');
           return reply(201, store.createTask(data.projectId, text(data.title, 'title', 300), text(data.instructions, 'instructions')));
         }
-        const taskRoute = path.match(/^\/tasks\/([^/]+)(\/(?:runs|status|messages|revisions|plan))?$/);
+        const taskRoute = path.match(/^\/tasks\/([^/]+)(\/(?:runs|status|messages|revisions|plan|checkpoints))?$/);
         if (taskRoute && method === 'GET' && !taskRoute[2]) return reply(200, context(taskRoute[1]));
+        if (taskRoute?.[2] === '/checkpoints' && method === 'GET') return reply(200, readCheckpoints(taskRoute[1]));
         if (taskRoute?.[2] === '/plan') {
           const task = store.task(taskRoute[1]);
           if (method === 'GET') return reply(200, { revision: task.revision, ...store.plans.review(task.id) });
@@ -502,8 +527,9 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           const data = await body(req);
           const run = tokens.get(req.headers.authorization?.replace(/^Bearer /, ''));
           if (run) sameProjectTask(run, taskRoute[1]);
-          return reply(202, await launch(taskRoute[1], text(data.provider, 'provider', 100), text(data.model, 'model', 200),
-            data.objective === undefined ? null : text(data.objective, 'objective', 6000), data.skills, data.extensions, data.workspacePath, run?.id, data.interactive, data.modelSettings, data.turnTimeoutSeconds, data.mcp, data.wakeOnPeer));
+          return reply(202, await launch(taskRoute[1], { ...data,
+            provider: text(data.provider, 'provider', 100), model: text(data.model, 'model', 200),
+            objective: data.objective === undefined ? null : text(data.objective, 'objective', 6000) }, run?.id));
         }
         const runRoute = path.match(/^\/runs\/([^/]+)(\/(?:stop|live|input|recover|capabilities|fresh|goal))?$/);
         if (runRoute) {
@@ -531,9 +557,9 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
               const draft = freshDraft(store.run(run.id));
               if (data.confirmation !== draft.confirmation) throw problem(409, 'Review the current /fresh configuration before confirming.');
               const paths = files => files.map(f => f.path);
-              return reply(202, await launch(run.task_id, draft.provider, draft.model, null, paths(draft.capabilities.skills),
-                paths(draft.capabilities.extensions), draft.workspacePath, null, true, draft.modelSettings, undefined,
-                paths(draft.capabilities.mcp), draft.wakeOnPeer, draft));
+              return reply(202, await launch(run.task_id, { ...draft, interactive: true,
+                skills: paths(draft.capabilities.skills), extensions: paths(draft.capabilities.extensions),
+                mcp: paths(draft.capabilities.mcp) }, null, draft));
             }
           }
           if (runRoute[2] === '/capabilities') {
@@ -546,12 +572,12 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           }
           if (method === 'GET' && !runRoute[2]) {
             const changes = store.capabilityHistory(run.id);
-            return reply(200, { ...run, ...(changes.length ? { capabilityChanges: changes } : {}), runtimeObservation: job?.observation });
+            return reply(200, { ...run, ...runSignals(store, run, job), ...(changes.length ? { capabilityChanges: changes } : {}), runtimeObservation: job?.observation });
           }
           if (method === 'GET' && runRoute[2] === '/live') {
             const after = pageNumber(requestUrl.searchParams.get('after'), 0, 0, Number.MAX_SAFE_INTEGER);
             const task = store.task(run.task_id);
-            return reply(200, { run, project: store.project(task.project_id).name, task: task.title,
+            return reply(200, { run, peerWake: peerStatus(store, run, job), project: store.project(task.project_id).name, task: task.title,
               available: Boolean(job), active: Boolean(job?.active), policy: job ? job.interactive ? 'interactive' : 'background' : null,
               phase: job?.phase ?? null, queued: job?.queued ?? 0, resources: resources(),
               ...(job?.live.read(after) ?? { events: [], nextCursor: 0, truncated: false }) });
@@ -586,11 +612,13 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             const data = await body(req);
             if (data.confirmReusable !== true) throw problem(400, 'Confirm that you independently checked the old worker is gone and the workspace is reusable; the Run outcome and external effects remain unknown');
             if (job?.active) throw problem(409, 'The service still owns this worker; use run stop');
-            return reply(200, store.recoverWorkspace(run.id, text(data.note, 'recovery note', 3000)));
+            const recovered = store.recoverWorkspace(run.id, text(data.note, 'recovery note', 3000));
+            return reply(200, { ...recovered, ...runSignals(store, recovered, job) });
           }
           if (method === 'POST' && runRoute[2] === '/stop') {
             await stopJob(job, 'client_stop');
-            return reply(200, store.run(run.id));
+            const stopped = store.run(run.id);
+            return reply(200, { ...stopped, ...runSignals(store, stopped, job) });
           }
         }
         if (method === 'POST' && path === '/shutdown') {

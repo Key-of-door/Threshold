@@ -1,7 +1,7 @@
 import { createInterface, clearLine, cursorTo } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { format, preview } from './cli-format.mjs';
-import { executionLabel } from './execution.mjs';
+import { executionLabel, wakeLabel } from './execution.mjs';
 import { describeFresh, describePlanReview, planChoice, planRequest, runCommandUsage, parseCapabilityCommand, parseGoalCommand } from './run-command.mjs';
 import { goalLabel } from './run-goal.mjs';
 
@@ -32,7 +32,7 @@ export async function attachRun({ id, call, options, input = process.stdin, outp
   if (snapshot.run.objective) write(f.pair('Work', snapshot.run.objective));
   if (snapshot.run.execution) write(f.pair('Execution', executionLabel(snapshot.run.execution)));
   if (snapshot.run.execution?.goal) write(f.text('dim', goalLabel(snapshot.run.execution.goal)));
-  let state;
+  let state, lastWake;
   function show(value) {
     if (value.truncated) write(f.text('dim', 'Earlier live activity is no longer available.'));
     for (const event of value.events) write(activityText(event, options));
@@ -44,6 +44,11 @@ export async function attachRun({ id, call, options, input = process.stdin, outp
       if (!value.active && value.run.execution?.stopReason) write(f.pair('Stop reason', value.run.execution.stopReason));
       if (value.active) write(f.text('dim', `${value.resources.unsettled} unsettled Runs in this home. Waiting workers keep their worktrees.`));
       state = next;
+    }
+    if (value.active && value.peerWake?.wakeOnPeer) {
+      const wake = wakeLabel(value.peerWake);
+      if (wake !== lastWake) write(f.text('dim', wake));
+      lastWake = wake;
     }
     if (!value.available) write(f.text('dim', 'Live activity is not held in this service process. Inspect the Task and Git.'));
   }

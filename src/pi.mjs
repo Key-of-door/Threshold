@@ -44,10 +44,10 @@ export function startPi({ cwd, agentDir, provider, model, env, interactive = fal
         const line = buffer.slice(0, n).replace(/\r$/, ''); buffer = buffer.slice(n + 1);
         if (!line) continue;
         let event = JSON.parse(line); sequence++;
-        // Our MCP adapter publishes status through Pi's supported RPC UI surface,
+        // Our adapters publish status through Pi's supported RPC UI surface,
         // which keeps it out of conversation messages and model context.
-        if (event.type === 'extension_ui_request' && event.method === 'setStatus' && event.statusKey === 'threshold:mcp') {
-          try { const status = JSON.parse(event.statusText); event = { ...status, type: 'threshold_mcp' }; }
+        if (event.type === 'extension_ui_request' && event.method === 'setStatus' && ['threshold:mcp','threshold:context'].includes(event.statusKey)) {
+          try { const status = JSON.parse(event.statusText); event = { ...status, type: event.statusKey === 'threshold:mcp' ? 'threshold_mcp' : 'threshold_context' }; }
           catch { /* Ignore malformed status; retain the original UI event. */ }
         }
         if (event.type === 'response' && pending.has(event.id)) {

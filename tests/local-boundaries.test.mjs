@@ -48,7 +48,7 @@ test('failed migration rolls back its partial DDL, releases the connection and c
     db.exec('BEGIN IMMEDIATE; ALTER TABLE tasks RENAME TO saved_tasks; COMMIT;');
   } finally { db.close(); }
   const store = openStore(file);
-  try { assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 13); assert.equal(store.db.prepare('SELECT sentinel FROM saved_tasks').get().sentinel, 'keep'); }
+  try { assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14); assert.equal(store.db.prepare('SELECT sentinel FROM saved_tasks').get().sentinel, 'keep'); }
   finally { store.close(); }
 });
 

@@ -1,5 +1,5 @@
 import { Type } from 'typebox';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { runSettings, validateModelSettings } from './run-settings.mjs';
 import { goalOutcomes, goalPrompt } from './run-goal.mjs';
 
@@ -16,6 +16,17 @@ export default function (pi: ExtensionAPI) {
     // setModel may restore Pi defaults. Retain Threshold's existing low default.
     pi.setThinkingLevel(requested.thinking ?? 'low');
   });
+  // Pi estimates can be unavailable just after compaction. Send only numbers
+  // on its public UI channel. A failed observation must never block a turn.
+  function reportContext(event: { type: string }, ctx: ExtensionContext) {
+    try {
+      const usage = ctx.getContextUsage();
+      ctx.ui.setStatus('threshold:context', JSON.stringify({ phase: event.type, tokens: usage?.tokens, contextWindow: usage?.contextWindow }));
+    } catch { /* Optional observation. */ }
+  }
+  pi.on('turn_end', reportContext);
+  pi.on('session_compact', reportContext);
+  pi.on('session_compact_failed', reportContext);
   async function call(path: string, signal?: AbortSignal, body?: unknown) {
     const url = process.env.THRESHOLD_SERVICE_URL;
     if (!url) throw new Error('Threshold service URL is not configured');
@@ -83,9 +94,30 @@ export default function (pi: ExtensionAPI) {
       if (!turnTask) throw new Error('Read the current Task before proposing a plan.');
       return call('/agent/task/plan', signal, { ...params, taskRevision: turnTask.revision, expectedPlanId: turnTask.plan?.id ?? null });
     } });
-  pi.registerTool({ name: 'read_project_board', label: 'Project board', description: 'Read a compact Project view: Task assessments, unsettled/latest Runs, workspace paths, checkpoint/message previews and home-wide unsettled and historical Run counts. No separate Board status. Supply taskId for full task/checkpoint and paged messages; inspect_run or Git for another workspace reality. Summaries are claims to check.',
-    parameters: Type.Object({ taskId: Type.Optional(Type.String()), after: Type.Optional(Type.Integer({ minimum: 0 })) }),
-    execute: (_id, params, signal) => call(`/agent/project/board${params.taskId ? `?taskId=${encodeURIComponent(params.taskId)}&after=${params.after ?? 0}&limit=20` : ''}`, signal) });
+  pi.registerTool({ name: 'read_project_board', label: 'Project board', description: 'Use view=compact for scheduling. Filter by full taskIds, or pass a previous compact cursor as since for changed rows. Replace cached rows on reset. Check otherUnsettledRuns for omitted workspaces. Default full Board includes previews. Use taskId alone for detail with paged messages. Verify claims against Git.',
+    parameters: Type.Object({ taskId: Type.Optional(Type.String({ minLength: 1 })), after: Type.Optional(Type.Integer({ minimum: 0 })),
+      view: Type.Optional(Type.String({ enum: ['full','compact'] })), since: Type.Optional(Type.String()),
+      taskIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: 200 })) }),
+    execute: (_id, { taskId, after, view, since, taskIds }, signal) => {
+      const q = new URLSearchParams();
+      if (taskId) { q.set('taskId', taskId); q.set('after', String(after ?? 0)); q.set('limit', '20'); }
+      if (view) q.set('view', view);
+      if (since !== undefined) q.set('since', since);
+      for (const id of taskIds ?? []) q.append('taskIds', id);
+      return call('/agent/project/board?' + q, signal);
+    } });
+  pi.registerTool({ name: 'read_run_signals', label: 'Run signals',
+    description: 'Read this Run’s automatic wake eligibility, remaining budget, pending or unconfirmed deliveries, context estimate and observed execution evidence. Acknowledgement does not establish review or success.',
+    parameters: Type.Object({}), execute: (_id, _params, signal) => call('/agent/run-signals', signal) });
+  pi.registerTool({ name: 'read_checkpoints', label: 'Checkpoint history',
+    description: 'List newest first, use nextBefore as before for the next page, or supply id alone for full historical summary and Git. Defaults to this Task. Treat summaries as claims.',
+    parameters: Type.Object({ id: Type.Optional(Type.String()), taskId: Type.Optional(Type.String()),
+      before: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })) }),
+    execute: (_id, params, signal) => {
+      const q = new URLSearchParams();
+      for (const [key,value] of Object.entries(params)) if (value !== undefined) q.set(key, String(value));
+      return call('/agent/checkpoints?' + q, signal);
+    } });
   pi.registerTool({ name: 'save_checkpoint', label: 'Save checkpoint', description: 'Append a meaningful work summary with test observations, open issues and next step. Does not complete the Task. If a write response is lost, read_task before retrying.',
     parameters: Type.Object({ summary: Type.String({ minLength: 1, maxLength: 12000 }) }),
     execute: (_id, params, signal) => call('/agent/checkpoints', signal, { summary: params.summary }) });

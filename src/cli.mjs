@@ -23,10 +23,10 @@ async function main() {
   };
   try {
     ({ values: args, positionals: commands } = parseArgs({ allowPositionals: true, options: {
-      ...Object.fromEntries(['home', 'agent-dir', 'port', 'name', 'repo', 'project', 'title', 'instructions', 'instructions-file', 'task', 'provider', 'model', 'run', 'target', 'value', 'objective', 'status', 'note', 'body', 'body-file', 'after', 'limit', 'workspace', 'max-parallel-runs', 'max-runs', 'thinking', 'context-window', 'max-output-tokens', 'turn-timeout'].map(key => [key, { type: 'string' }])),
+      ...Object.fromEntries(['home', 'agent-dir', 'port', 'name', 'repo', 'project', 'title', 'instructions', 'instructions-file', 'task', 'provider', 'model', 'run', 'target', 'value', 'objective', 'status', 'note', 'body', 'body-file', 'after', 'limit', 'workspace', 'max-parallel-runs', 'max-runs', 'thinking', 'context-window', 'max-output-tokens', 'turn-timeout', 'task-ids', 'since', 'peer-wake-limit', 'id', 'before'].map(key => [key, { type: 'string' }])),
       skill: { type: 'string', multiple: true }, extension: { type: 'string', multiple: true }, mcp: { type: 'string', multiple: true },
       proposal: { type: 'string' }, choice: { type: 'string' },
-      ...Object.fromEntries(['summary', 'json', 'all', 'include-archived', 'help', 'version', 'ascii', 'no-color', 'no-mouse', 'attach', 'wake-on-peer', 'confirm-reusable', 'init-git'].map(key => [key, { type: 'boolean' }])) } }));
+      ...Object.fromEntries(['summary', 'json', 'all', 'include-archived', 'help', 'version', 'ascii', 'no-color', 'no-mouse', 'attach', 'wake-on-peer', 'compact', 'confirm-reusable', 'init-git'].map(key => [key, { type: 'boolean' }])) } }));
   } catch (error) { report(`${error.message}\nRun threshold --help.`); return 1; }
   if (args.version) { console.log(`threshold ${JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version}`); return 0; }
   const runPosition = commands[0] === 'run' && ['stop', 'attach', 'recover'].includes(commands[1]) && commands.length === 3 ? commands.pop() : undefined;
@@ -144,6 +144,11 @@ async function main() {
         if (args[key] !== undefined) console.error(`--${key} is obsolete and will be ignored.`);
       }
     }
+    const wakeLimit = args['peer-wake-limit'];
+    if (wakeLimit !== undefined && (!args['wake-on-peer'] || !/^[1-9]\d*$/.test(wakeLimit) || !Number.isSafeInteger(Number(wakeLimit))))
+      throw new Error('--peer-wake-limit requires --wake-on-peer and a positive integer.');
+    if ((args.before !== undefined || args.id !== undefined) && command !== 'checkpoints')
+      throw new Error('--before and --id require threshold checkpoints.');
     if (args['wake-on-peer'] && (command !== 'run' || !args.attach)) throw new Error('--wake-on-peer requires threshold run --attach.');
     if (args.attach && command !== 'run') throw new Error('--attach is a Run startup option. To connect later: threshold run attach ID.');
     if (args['include-archived'] && command !== 'status') throw new Error('--include-archived is a status option. Use threshold status --all --include-archived.');
@@ -152,10 +157,16 @@ async function main() {
       while (id) id = await attachRun({ id, call, options: { ...presentation, json: args.json,
         redraw: presentation.tty && process.env.TERM !== 'dumb' } });
     };
+    if (command !== 'board' && (args.compact || args['task-ids'] !== undefined || args.since !== undefined))
+      throw new Error('--compact, --task-ids and --since require threshold board.');
     const boardDisplay = async project => {
-      const value = await call(`/projects/${project}/board`);
+      const query = new URLSearchParams();
+      if (args.compact) query.set('view', 'compact');
+      if (args['task-ids'] !== undefined) query.set('taskIds', args['task-ids']);
+      if (args.since !== undefined) query.set('since', args.since);
+      const value = await call(`/projects/${project}/board` + (query.size ? '?' + query : ''));
       const interactions = {};
-      if (!args.json) for (const task of value.tasks) for (const run of task.unsettledRuns ?? []) {
+      if (!args.json && value.view !== 'compact') for (const task of value.tasks) for (const run of task.unsettledRuns ?? []) {
         try { const live = await call(`/runs/${run.id}/live`); if (live.active) interactions[run.id] = live.phase; } catch {}
       }
       if (args.json) print(value);
@@ -220,6 +231,10 @@ async function main() {
     } else if (command === 'task update') {
       const task = required('task'), status = required('status'), note = required('note');
       print(await call(`/tasks/${await entity('task', task)}/status`, { status, note }));
+    } else if (command === 'checkpoints') {
+      const query = new URLSearchParams();
+      for (const key of ['id','before','limit']) if (args[key] !== undefined) query.set(key,args[key]);
+      print(await call(`/tasks/${await entity('task', required('task'))}/checkpoints?${query}`));
     } else if (command === 'task history') {
       const id = await entity('task', required('task'));
       print(await call(`/tasks/${id}/revisions?after=${encodeURIComponent(args.after ?? '0')}&limit=${encodeURIComponent(args.limit ?? '10')}`));
@@ -277,7 +292,7 @@ async function main() {
       const task = required('task'), provider = required('provider'), model = required('model');
       const run = await call(`/tasks/${await entity('task', task)}/runs`, { provider, model, objective: args.objective,
         modelSettings, turnTimeoutSeconds,
-        interactive: Boolean(args.attach), wakeOnPeer: args['wake-on-peer'], workspacePath: args.workspace && resolve(args.workspace), skills: args.skill?.map(path => resolve(path)), extensions: args.extension?.map(path => resolve(path)), mcp: args.mcp?.map(path => resolve(path)) });
+        interactive: Boolean(args.attach), wakeOnPeer: args['wake-on-peer'], peerWakeLimit: wakeLimit === undefined ? undefined : Number(wakeLimit), workspacePath: args.workspace && resolve(args.workspace), skills: args.skill?.map(path => resolve(path)), extensions: args.extension?.map(path => resolve(path)), mcp: args.mcp?.map(path => resolve(path)) });
       if (args.attach) await attach(run.id); else print(run);
     } else if (command === 'capability attach' || command === 'capability detach') {
       const files = [...(args.skill ?? []).map(path => ({ kind: 'skill', path })), ...(args.mcp ?? []).map(path => ({kind: 'mcp', path}))];

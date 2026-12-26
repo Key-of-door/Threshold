@@ -5,7 +5,7 @@ import { ProcessTerminal, TuiAltScreen, Editor, VStack, ScrollView, matchesKey, 
   KeybindingsManager, TUI_KEYBINDINGS, getKeybindings, setKeybindings, Text } from '@earendil-works/pi-tui';
 import { display } from './cli-display.mjs';
 import { format, readable } from './cli-format.mjs';
-import { executionLabel } from './execution.mjs';
+import { executionLabel, wakeLabel } from './execution.mjs';
 import { describeFresh, describeCurrentPlan, describePlanReview, planChoice, planPreview, planRequest, runCommandUsage, parseCapabilityCommand, parseGoalCommand } from './run-command.mjs';
 import { goalLabel } from './run-goal.mjs';
 import { optionLetter } from './task-plans.mjs';
@@ -151,13 +151,26 @@ export class ThresholdTui {
   }
   async openTask(id, tab = 'overview') {
     if (id !== this.task?.task.id) { this.task = { task: { id } }; this.messageAfter = 0; this.messageHistory = []; this.messages = null; this.git = null; }
+    this.historyPage = null; this.selectedCheckpoint = null;
     this.tab = tab; this.run = null; this.live = null; this.setPage('task'); await this.refresh();
   }
   async openRun(id, inspect = false) {
     if (id !== this.run?.id) { this.run = { id }; this.live = null; }
     this.setPage(inspect ? 'inspect' : 'run'); await this.refresh();
   }
+  async viewHistory({ before, id } = {}) {
+    const route = this.route, taskId = this.task.task.id;
+    const query = new URLSearchParams({ limit: '8' });
+    if (before) query.set('before', before);
+    if (id) query.set('id', id);
+    const value = await this.call(`/tasks/${taskId}/checkpoints?${query}`);
+    if (route !== this.route || this.closed) return;
+    if (!id) this.historyPage = value;
+    this.selectedCheckpoint = value.checkpoint ?? null;
+    this.scroll.scrollToStart(); this.focusReset = true;
+  }
   async switchTab(tab) {
+    this.historyPage = null; this.selectedCheckpoint = null;
     this.tab = tab; this.route++; this.scroll.scrollToStart();
     if (tab === 'git' && !this.git) await this.showGit(this.task.project.repo_path); else await this.refresh();
   }
@@ -261,6 +274,8 @@ export class ThresholdTui {
       }
       if (form.draft.mode === 'interactive') blocks.push(
         item('peer-wake', `[${form.draft.wakeOnPeer ? 'x' : ' '}] Wake when addressed by a peer Run`, () => { form.draft.wakeOnPeer = !form.draft.wakeOnPeer; }),
+        ...(form.draft.wakeOnPeer ? [field('peerWakeLimit', 'Automatic wakes per client input', form.draft.peerWakeLimit, '3 (default)',
+          () => this.editText(form.key+':peerWakeLimit', 'Peer wake limit', form.draft.peerWakeLimit ?? '', value => { form.draft.peerWakeLimit = value.trim(); }), 38)] : []),
         T('Interactive / no turn deadline. Waiting keeps the worktree occupied.', 'dim', { indent: 4 }));
       blocks.push(R(A('models', 'Choose configured model', () => this.chooseModel(form)), A('worktrees', 'Choose existing worktree', () => this.chooseWorktree(form))));
       blocks.push(T('Capabilities default to none on a fresh draft; selected paths do not prove loading or execution.\nContext/output are ceilings, not usage or a total Run budget.', 'dim'));
@@ -497,7 +512,10 @@ export class ThresholdTui {
         R(A('controlled', 'fake_deploy decision details', () => { this.detail = JSON.stringify(v.controlled, null, 2)+'\n\nHuman CLI only: threshold decision --task '+v.task.id+' --target preview --value allow\nLocal fake deployment only; not general tool approval.'; this.setPage('detail'); })),
       ], { rightWidth: 50 }));
     } else if (this.tab === 'checkpoint') {
-      const c = v.checkpoint;
+      const c = this.selectedCheckpoint ?? v.checkpoint;
+      if (c) blocks.push(R(A('history', 'Checkpoint history', () => this.viewHistory()),
+        ...(this.historyPage ? [A('latest', 'Return to latest', () => this.switchTab('checkpoint'))] : [])));
+      if (this.selectedCheckpoint) blocks.push(section('Historical checkpoint', c.id));
       if (!c) blocks.push(T('Not saved yet.', 'dim'));
       else blocks.push(fields([['Source', `agent summary${this.dot}run ${c.run_id}`], ['Saved', when(c.created_at)]]),
         ...this.timestampDetails(`checkpoint:${v.task.id}:${c.created_at}`, c.created_at),
@@ -505,6 +523,13 @@ export class ThresholdTui {
         section('Git at checkpoint', 'historical, not current'),
         fields(Object.entries(c.git ?? {}).map(([k, val]) => [k, val === null || val === undefined ? 'not recorded' : val === '' ? '(empty)' : typeof val === 'object' ? JSON.stringify(val) : String(val)])),
         T('Use the Git tab for a fresh observation of a chosen workspace.', 'dim'));
+      if (this.historyPage) {
+        blocks.push(section('History', 'snapshot / newest first'));
+        for (const row of this.historyPage.checkpoints) blocks.push(
+          R(A('history:'+row.id, when(row.created_at)+' / run '+short(row.run_id), () => this.viewHistory({ id: row.id }))),
+          T(row.preview+(row.truncated ? '...' : ''), 'dim'));
+        if (this.historyPage.nextBefore) blocks.push(R(A('older', 'Older checkpoints', () => this.viewHistory({ before: this.historyPage.nextBefore }))));
+      }
     } else if (this.tab === 'messages') {
       blocks.push(section('Task inbox', `${v.messageInbox.count} records${this.dot}count is not unread`), T('Reads do not consume messages. Writing here does not launch or notify a Run.', 'dim'),
         ...this.retryControls(`message:${v.task.id}`),
@@ -549,12 +574,15 @@ export class ThresholdTui {
   }
   runBlocks() {
     const r = this.run, live = this.live; if (!r?.task_id) return [T('Loading Run…', 'dim')];
+    const wake = live?.peerWake ?? r.peerWake;
     const phase = live?.available ? live.active ? live.phase ?? 'unavailable' : 'inactive' : null;
     const blocks = zone('top',
       heading(`${this.dot.trimStart()}${phase ? `${phase}${this.dot}live snapshot` : 'live activity unavailable'}`, { lead: this.fmt().state(r), tone: phase && live.active ? 'accent' : 'dim', right: { text: executionLabel(r.execution), tone: 'dim' } }),
       T(`${r.provider} / ${r.model} ${this.dot} ${r.workspace_path ?? 'workspace not recorded'}`, 'dim'),
       T(`Run ${r.id}${live?.available ? `${this.dot}queued ${live.queued}${this.dot}${live.resources.unsettled} unsettled in home` : ''}`, 'dim'),
       r.execution?.goal && T(goalLabel(r.execution.goal, { detail: false }), r.execution.goal.status === 'paused' ? 'dim' : 'accent'),
+      wake?.wakeOnPeer && active(r) && T(wakeLabel(wake),
+        wake.unconfirmedMessages || wake.unconfirmedEnds || !wake.remainingWakes ? 'warn' : 'dim'),
       r.error && T(r.error, 'error'),
       typeof r.exit_code === 'number' && T(`Observed exit code: ${r.exit_code}`, r.exit_code === 0 ? 'dim' : 'error'),
       r.execution?.stopReason && T(`Stop reason: ${r.execution.stopReason}`, 'dim'),

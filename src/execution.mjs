@@ -7,6 +7,10 @@ export function executionSettings(interactive, seconds) {
   return { mode: interactive ? 'interactive' : 'background', turnTimeoutSeconds: interactive ? null : seconds ?? defaultTurnTimeoutSeconds };
 }
 
+export function wakeLabel(wake) {
+  return `Peer wake ${wake.remainingWakes ?? '?'}/${wake.limit} / ${wake.blockedReason ?? 'eligible'} / ${wake.pendingMessages} messages + ${wake.pendingEnds} exits pending / ${wake.unconfirmedMessages + wake.unconfirmedEnds} unconfirmed`;
+}
+
 export function executionLabel(execution) {
   if (!execution) return 'Not recorded';
   if (execution.mode === 'interactive') return 'Interactive / no turn deadline' + (execution.wakeOnPeer ? ' / peer wake enabled' : '');

@@ -56,7 +56,7 @@ export async function projectAtCwd(projects, cwd) {
 
 export function runDraft(project, catalog = {}, timeout = 1800) {
   return { provider: catalog.defaultProvider ?? '', model: catalog.defaultModel ?? '', thinking: 'low', contextWindow: '', maxOutputTokens: '',
-    mode: 'interactive', wakeOnPeer: false, turnTimeoutSeconds: String(timeout), objective: '', workspacePath: project.repo_path, skills: '', extensions: '', mcp: '' };
+    mode: 'interactive', wakeOnPeer: false, peerWakeLimit: '', turnTimeoutSeconds: String(timeout), objective: '', workspacePath: project.repo_path, skills: '', extensions: '', mcp: '' };
 }
 
 export function runPayload(draft, cwd) {
@@ -75,8 +75,14 @@ export function runPayload(draft, cwd) {
     if (!/^[1-9][0-9]*$/.test(draft[key])) throw new Error(`${key} must be a positive integer or empty for Pi default.`);
     settings[key] = Number(draft[key]);
   }
+  let peerWakeLimit;
+  if (interactive && draft.wakeOnPeer && draft.peerWakeLimit?.trim()) {
+    peerWakeLimit = Number(draft.peerWakeLimit);
+    if (!/^[1-9]\d*$/.test(draft.peerWakeLimit) || !Number.isSafeInteger(peerWakeLimit))
+      throw new Error('Peer wake limit must be a positive integer or empty for the default of 3.');
+  }
   const paths = text => text.split(/\r?\n/).map(p => p.trim()).filter(Boolean).map(p => resolve(cwd, p));
-  return { provider: draft.provider.trim(), model: draft.model.trim(), interactive, ...(interactive && draft.wakeOnPeer ? { wakeOnPeer: true } : {}),
+  return { provider: draft.provider.trim(), model: draft.model.trim(), interactive, ...(interactive && draft.wakeOnPeer ? { wakeOnPeer: true, ...(peerWakeLimit ? { peerWakeLimit } : {}) } : {}),
     modelSettings: runSettings(settings), ...(timeout === undefined ? {} : { turnTimeoutSeconds: timeout }),
     ...(draft.objective.trim() ? { objective: draft.objective } : {}), workspacePath: resolve(cwd, draft.workspacePath),
     skills: paths(draft.skills), extensions: paths(draft.extensions), mcp: paths(draft.mcp ?? '') };

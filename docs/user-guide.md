@@ -415,9 +415,39 @@ send_message({ targetRunId: "FULL_RECEIVER_RUN_ID", body: "I reproduced the fail
 
 The service derives the destination Task from the receiver and the sender from its credential. Both Runs must belong to the same Project. An explicit `taskId` must match the receiver's Task. A targeted reply may include `replyToMessageId` referencing a message in that Project.
 
-Busy recipients finish their current work. After Pi settles, an opted-in receiver takes up to four pending messages in ID order in one prompt. It can verify the claims, act, defer or end the turn. Each Run has three automatic wakes until the next accepted local client input. Surplus messages stay in the inbox. Stop ends the worker. An ended, unknown, background or opted-out Run keeps its addressed messages as inbox records.
+Busy recipients finish their current work. After Pi settles, an opted-in receiver takes up to four pending messages in ID order in one prompt. It can verify the claims, act, defer or end the turn. By default the Run has three automatic wakes until the next accepted local client input. Set a positive integer with `--peer-wake-limit N` alongside `--attach --wake-on-peer` or set `peerWakeLimit` on the launch request. `/fresh` reviews the limit and starts a new count. Surplus messages stay in the inbox. Stop ends the worker. An ended, unknown, background or opted-out Run keeps its addressed messages as inbox records.
 
 Read the destination Task's messages to inspect `from_run_id`, `target_run_id`, `reply_to_message_id` and `delivery_state`. A targeted message starts as `pending`. The service durably marks an attempt `unconfirmed` before sending and marks it `accepted` when Pi acknowledges the prompt. To establish what the receiver actually did, inspect its public activity, checkpoint and workspace. If the connection fails during dispatch, inspect before sending another message. Restart preserves the delivery record and never automatically replays the attempt or assigns it to a replacement Run. Schema v10 adds these delivery records alongside existing inbox messages.
+
+### Follow a busy Project
+
+```sh
+threshold board --project PROJECT_ID --compact --json
+threshold board --project PROJECT_ID --task-ids TASK_ID_A,TASK_ID_B --json
+threshold board --project PROJECT_ID --task-ids TASK_ID_A,TASK_ID_B --since CURSOR --json
+threshold status --run RUN_ID
+threshold checkpoints --task TASK_ID --limit 5
+threshold checkpoints --task TASK_ID --before CHECKPOINT_ID
+threshold checkpoints --task TASK_ID --id CHECKPOINT_ID
+```
+
+The default Board still provides previews. Compact rows contain identifiers, title, assessment, revision, plan state, latest checkpoint ID, inbox counts and Run summaries. Supply up to 200 full Task IDs in the current Project. The agent tool accepts `read_project_board({ view: "compact", taskIds: [id] })`. Use `taskId` alone for full Task detail.
+
+Keep the returned `cursor` with the exact Project and filter. On the next read pass it as `since`. When `delta` is true, replace only the returned Task rows. A different selection or service restart returns a snapshot with `reset: true`. Replace the selection's cached rows on any snapshot. Check both each returned Task's `unsettledRuns` and the new `otherUnsettledRuns` array on every read. Together they are the entire current occupancy for this Project, even for an empty delta. The service checks occupancy again at launch. Resources are home-wide. The cursor reports Task changes, so inspect a Run directly for live phase, context and delivery changes.
+
+Checkpoint pages contain up to 20 previews, newest first. Follow `nextBefore` until null. Pass a full checkpoint ID with `--id` for the saved summary and historical Git observation. `read_checkpoints({ taskId, before, limit })` and `read_checkpoints({ taskId, id })` provide the same reads within the Project. Omitting taskId selects the current Task. Existing Task reads still return the latest checkpoint.
+
+### Distinguish a finding from a worker exit
+
+An interactive scheduler with peer wakes enabled can request `notifyOnEnd: true` on a background `start_run` call. The service binds that notification to the initiating Run. A `run_ended` record becomes eligible after the child's end record commits and its workspace reservation clears. A later worker may already have reserved that workspace. Check the child's exit code, error and actual outputs. Startup failures and interrupted workers also warrant review. An unknown exit never generates an end notice.
+
+A batch takes up to four records, addressed messages first and then pending exits. Each batch uses one automatic wake. End notices leave the Task inbox and approval records unchanged. The service never redirects a notice to a replacement Run. If the recipient ends first, the child is still inspectable. Continue using direct inspection for older service versions.
+
+Use `threshold status --run ID --json`, `inspect_run` or `read_run_signals({})` (self) to see `peerWake` and `executionEvidence`.
+
+- `eligible` means an idle Run could accept an automatic prompt. `blockedReason`, `remainingWakes`, pending and unconfirmed counts distinguish a busy Run, a depleted budget and a failed acknowledgement. A null remaining count means the runtime is unavailable. Inspect before sending a new input.
+- The child's `endDelivery` follows the same pending, unconfirmed and accepted states as peer delivery. Acceptance records Pi's acknowledgement. The parent still needs to verify the work.
+- Counts and latest IDs refer to the Run's own checkpoints and outgoing messages. Schema v14 saves a small summary at finalization, including observed start/end HEADs, model errors, last turn signal, tool-call count and Pi's latest available context estimate. Older or interrupted records may lack a summary. HEAD movement cannot establish authorship. Context tokens may be unknown after compaction. No transcript or compaction text is saved by this feature.
 
 ## Optional capabilities and worktrees
 
@@ -511,8 +541,8 @@ a repository's instruction file has automatically been loaded.
 Finish the current work or intentionally stop it with `threshold service stop` (this stops managed
 workers), then back up the closed service home. Run `npm install -g threshold-lite@alpha`, check
 `threshold --version`, and use `threshold service start`. Keep the same `--home` and, if used,
-`--agent-dir`. Starting the alpha.11 service upgrades the database to schema 13. Use the
-pre-upgrade backup to return to an older release. [Upgrade instructions](release-alpha11.md#upgrade)
+`--agent-dir`. Starting the alpha.12 service upgrades the database to schema 14. Use the
+pre-upgrade backup to return to an older release. [Upgrade instructions](release-alpha12.md#upgrade)
 
 If you temporarily defined a PowerShell `function threshold` to run a source checkout, it still takes
 precedence over the installed npm command. Open a fresh terminal, or remove only that function with

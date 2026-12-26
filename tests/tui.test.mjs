@@ -64,6 +64,8 @@ test('client classifies ambiguous POST outcomes; fresh configuration is Run-loca
   assert.deepEqual(a.skills, [resolve(dir, 'one'), resolve(dir, 'two')]);
   assert.equal(a.wakeOnPeer, undefined);
   d.wakeOnPeer = true; assert.equal(runPayload(d, dir).wakeOnPeer, true);
+  d.peerWakeLimit = '0'; assert.throws(() => runPayload(d, dir), /positive integer/);
+  d.peerWakeLimit = '8'; assert.equal(runPayload(d, dir).peerWakeLimit, 8);
   assert.equal(runDraft({ repo_path: dir }).skills, '');
   d.mode = 'background'; assert.equal(runPayload(d, dir).turnTimeoutSeconds, 1800);
   assert.equal(runPayload(d, dir).wakeOnPeer, undefined);
@@ -276,6 +278,14 @@ test('Message and checkpoint timestamps retain exact ISO values inside the narro
     assert.ok(checkpoint.join('\n').includes(first));
     await open(`time:checkpoint:task:${first}`);
     assert.ok(!app.doc.render(40).join('\n').includes(first));
+    const row = { id:'previous', run_id:'source-run', created_at:second, preview:'Earlier work' };
+    app.call = async path => path.includes('id=previous')
+      ? { checkpoint:{ ...row, summary:'Full historical summary', git:{} } } : { checkpoints:[row], nextBefore:null };
+    await open('history');
+    assert.match(app.doc.render(40).join('\n'),/Earlier work/);
+    await open('history:previous');
+    assert.match(app.doc.render(40).join('\n'),/Full historical summary/);
+    assert.equal(app.task.checkpoint.summary,'Summary');
   } finally { app.close(); app.tui.stop(); }
 });
 

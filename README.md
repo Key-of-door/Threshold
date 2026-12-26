@@ -8,7 +8,7 @@ Threshold is a local multi-agent runtime where independent Pi coding agents work
 
 - **Persistent Tasks.** A fresh Run can read the latest acceptance criteria, selected plan, inbox and checkpoints after the previous worker exits.
 - **Independent worktrees.** A reviewer can test the original code while an implementer edits its own copy.
-- **Peer wakeups.** A finding addressed to an opted-in, idle Run can start its next turn. The receiver decides how to act.
+- **Peer wakeups.** An idle Run can wake on an addressed finding or a worker’s exit. It decides how to act.
 - **Live capabilities.** Attach or detach a Skill or MCP configuration while a Run waits for input and keep the same Pi session.
 
 ## Quick start
@@ -28,7 +28,9 @@ Run the commands one at a time. Skip setup if Pi already has your model credenti
 
 After `service start`, you can also open `threshold tui` and do the remaining steps there. In the attached CLI, `/detach` leaves the worker running. Use `threshold run stop RUN_ID` to end it.
 
-In an interactive Run, enter `/task` to revise the shared acceptance criteria or `/plan` to review and choose an approach. Use `/goal` to let the same Run keep working and `/pause` to take back control after the current turn. For a clean Pi session in the same worktree, review and confirm `/fresh`. In the TUI, enter these commands under **Run → Command**. [Alpha.11 release notes](docs/release-alpha11.md)
+Use `/task` to revise the criteria, `/plan` to choose an approach, `/goal` and `/pause` to control continuation, or `/fresh` to review a replacement session. In the TUI, choose **Run → Command**.
+
+**New in [alpha.12](docs/release-alpha12.md)** · Follow a busy Project with `threshold board --compact`, check why a Run is waiting with `threshold status --run ID`, and browse earlier work with `threshold checkpoints --task ID`. The [optional scheduler](https://github.com/Key-of-door/Threshold-capability#coordinating-long-work) can request a wake after a worker exits.
 
 ## How it fits together
 
@@ -40,7 +42,7 @@ Pi runs each agent. Threshold stores shared Task records in SQLite. Git holds th
 
 | Environment | Version tested | What ran |
 | --- | --- | --- |
-| Windows x64, Node 24.21.0 | alpha.11 · Pi 1.7.0 | 111 source tests and two real-Pi workflows against a fresh package install |
+| Windows x64, Node 24.21.0 | alpha.12 · Pi 1.7.0 | 117 source tests and real Pi workflows against a fresh package install |
 | Debian 13.6 x64, Node 24.19.0 | alpha.7 · Pi 0.99.1 | Published npm install, real Pi workers, CLI and TUI |
 | Ubuntu 24.04 x64 on WSL2, Node 24.18.0 | alpha.7 · Pi 0.99.1 | Clean source install and 84 tests |
 

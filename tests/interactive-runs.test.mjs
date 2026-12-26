@@ -53,6 +53,104 @@ test('public activity omits thinking, internal user/context and tool payloads, b
   assert.doesNotMatch(activityText({ type: 'reply', text: '\x1b[2Jhello' }), /\x1b/);
 });
 
+test('opted-in child exit wakes only its starter after release and preserves evidence without a Task decision', async () => {
+  const f = await fixture();
+  try {
+    const options = { provider:'fixture',model:'fixture',interactive:true,wakeOnPeer:true,peerWakeLimit:1 };
+    const path = '/tasks/'+f.task.id;
+    for (const change of [{peerWakeLimit:0},{peerWakeLimit:1.1},{wakeOnPeer:false},{notifyOnEnd:true}])
+      assert.equal((await f.call(path+'/runs',{...options,...change})).status,400);
+    const a = (await f.call(path+'/runs',options)).data;
+    const [parent] = f.workers;
+    const agent = (url,data) => f.call('/agent/'+url,data,parent.env.THRESHOLD_RUN_TOKEN);
+    const start = {taskId:f.task.id,workspacePath:f.other,objective:'child',notifyOnEnd:true};
+    const b = (await agent('project/runs',start)).data;
+    const child = f.workers[1];
+    assert.equal(b.started_by_run_id,a.id);
+    const childToken = child.env.THRESHOLD_RUN_TOKEN;
+    const checkpoint = (await f.call('/agent/checkpoints',{summary:'ready for review'},childToken)).data;
+    assert.equal((await agent('checkpoints?id='+checkpoint.id)).data.checkpoint.summary,'ready for review');
+    assert.equal((await f.call(path+'/checkpoints?limit=1')).data.checkpoints[0].id,checkpoint.id);
+    assert.equal((await f.call(path+'/checkpoints?limit=30')).status,400);
+    const cli = async (...args) => JSON.parse((await promisify(execFile)(process.execPath,
+      [fileURLToPath(new URL('../src/cli.mjs',import.meta.url)), ...args, '--home', f.home, '--json'],{ windowsHide:true })).stdout);
+    const first = await cli('board','--project',f.project.id,'--compact','--task-ids',f.task.id);
+    assert.equal(first.tasks.length,1);
+    const delta = await cli('board','--project',f.project.id,'--task-ids',f.task.id,'--since',first.cursor);
+    assert.equal(delta.delta,true); assert.equal(delta.tasks.length,0); assert.equal(delta.otherUnsettledRuns.length,2);
+    assert.equal((await cli('checkpoints','--task',f.task.id,'--id',checkpoint.id)).checkpoint.summary,'ready for review');
+    const compact = (await agent('project/board?taskIds='+f.task.id)).data;
+    assert.equal(compact.tasks[0].unsettledRuns.length,2);
+    assert.equal((await agent('run-signals')).data.peerWake.blockedReason,'working');
+    assert.equal(parent.inputs.length,0);
+    child.onEvent({type:'threshold_context', phase:'session_compact', summary:'PRIVATE'});
+    child.onEvent({type:'threshold_context', phase:'turn_end', tokens:125, contextWindow:500, secret:'PRIVATE'});
+    child.onEvent({type:'message_end',message:{stopReason:'error',errorMessage:'PRIVATE'}});
+    child.onEvent({type:'message_end',message:{stopReason:'stop'}});
+    child.settle();
+    for (let i=0;i<100 && !(await agent('run-signals')).data.peerWake.pendingEnds;i++) await delay(5);
+    assert.equal(parent.inputs.length,0);
+    assert.equal((await agent('run-signals')).data.peerWake.pendingEnds,1);
+    parent.settle();
+    for (let i=0;i<100 && !parent.inputs.length;i++) await delay(5);
+    const [exit] = JSON.parse(parent.inputs[0].message.split('\n').at(-1));
+    assert.deepEqual([exit.source,exit.run_id,exit.exit_code,exit.hasError],['run_ended',b.id,0,true]);
+    assert.doesNotMatch(JSON.stringify(exit),/PRIVATE/);
+    const result = (await agent('project/runs/'+b.id)).data;
+    assert.equal(result.status,'ended');
+    assert.equal(result.executionEvidence.endDelivery,'accepted');
+    assert.equal(result.executionEvidence.lastCheckpointId,checkpoint.id);
+    const summary = result.executionEvidence.summary;
+    assert.equal(summary.context.percent,25);
+    assert.equal(summary.context.compactions,1);
+    assert.equal(summary.modelErrors,1);
+    assert.equal(summary.lastTurn,'stop');
+    assert.ok(summary.startHead && summary.startHead === summary.endHead);
+    assert.doesNotMatch(JSON.stringify(summary),/PRIVATE/);
+    const next = await agent('project/runs',start);
+    assert.equal(next.status,202);
+    parent.settle();
+    f.workers[2].settle();
+    for (let i=0;i<100 && !(await agent('run-signals')).data.peerWake.pendingEnds;i++) await delay(5);
+    const status = (await f.call('/runs/'+a.id)).data.peerWake;
+    assert.deepEqual([status.blockedReason,status.pendingEnds,status.limit],['wake_budget_exhausted',1,1]);
+    assert.equal(parent.inputs.length,1);
+    assert.equal((await f.call('/runs/'+a.id+'/fresh')).data.peerWakeLimit,1);
+    assert.equal((await f.call(path)).data.controlled.decisions.length,0);
+    assert.equal((await f.call(path+'/messages')).data.messages.length,0);
+    assert.equal((await f.call(path)).data.task.status,'in_progress');
+    await f.restart();
+    assert.deepEqual((await f.call('/runs/'+b.id)).data.executionEvidence,result.executionEvidence);
+    assert.equal((await f.call('/runs/'+a.id)).data.peerWake.pendingEnds,1);
+  } finally { await f.close(); }
+});
+
+test('an uncertain exit prompt stays uncertain and is never redirected or retried', async () => {
+  const f = await fixture();
+  try {
+    const a = (await f.call('/tasks/'+f.task.id+'/runs',{ provider:'fixture',model:'fixture',interactive:true,wakeOnPeer:true })).data;
+    const [parent] = f.workers;
+    const start = { taskId:f.task.id,workspacePath:f.other,objective:'child',notifyOnEnd:true };
+    const b = (await f.call('/agent/project/runs',start,parent.env.THRESHOLD_RUN_TOKEN)).data;
+    const worker = f.workers[1];
+    assert.equal((await f.call('/agent/project/runs',start,worker.env.THRESHOLD_RUN_TOKEN)).status,400);
+    parent.settle();
+    parent.request = async (_type,args) => { parent.inputs.push(args); throw new Error('lost ack'); };
+    worker.settle();
+    for (let i=0;i<100 && !parent.inputs.length;i++) await delay(5);
+    assert.equal(parent.inputs.length,1);
+    const wake = (await f.call('/runs/'+a.id)).data.peerWake;
+    assert.deepEqual([wake.blockedReason,wake.unconfirmedEnds,wake.remainingWakes],['delivery_unconfirmed',1,2]);
+    await f.restart();
+    assert.equal((await f.call('/runs/'+b.id)).data.executionEvidence.endDelivery,'unconfirmed');
+    const next = await f.launch(true);
+    assert.equal((await f.call('/runs/'+next.id)).data.peerWake.unconfirmedEnds,0);
+    f.workers.at(-1).settle();
+    await delay(10);
+    assert.equal(f.workers.at(-1).inputs.length,0);
+  } finally { await f.close(); }
+});
+
 async function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'threshold-interactive-')), repo = join(home, 'repo'), other = join(home, 'other');
   git(home, 'init', repo); git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'seed');
@@ -256,6 +354,8 @@ test('peer batches wait for settlement, preserve sender identity, and fit a thre
     const fourth = (await send('fourth wake')).data;
     target.settle(); await delay(15);
     assert.equal(target.inputs.length, 3);
+    const wake = (await f.call('/runs/'+a.id+'/live')).data.peerWake;
+    assert.deepEqual([wake.blockedReason,wake.remainingWakes,wake.pendingMessages],['wake_budget_exhausted',0,1]);
     assert.equal((await inbox()).data.messages.at(-1).delivery_state, 'pending');
     await f.call('/runs/'+a.id+'/input', { message: 'Review the remaining evidence' });
     target.settle(); await waitInputs(5);
@@ -287,6 +387,9 @@ test('a lost peer RPC acknowledgement stays unconfirmed across settlement and re
     assert.equal(target.inputs.length, 1);
     target.settle(); await delay(10); assert.equal(target.inputs.length, 1);
     await f.restart();
+    const signals = (await f.call('/runs/'+a.id)).data.peerWake;
+    assert.equal(signals.unconfirmedMessages,1);
+    assert.equal(signals.eligible,false);
     const old = (await f.call('/tasks/'+f.task.id+'/messages')).data.messages[0];
     assert.equal(old.id,msg.id); assert.equal(old.from_run_id,b.id); assert.equal(old.delivery_state,'unconfirmed');
     assert.equal(f.workers.length,2);

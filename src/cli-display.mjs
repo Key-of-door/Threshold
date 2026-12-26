@@ -24,12 +24,13 @@ const commands = {
   'project create': ['[--repo PATH] [--name NAME] [--init-git]', 'Register an existing folder. In a terminal, ask for its absolute path and offer Git initialization when needed. Scripts use --repo and explicitly --init-git for a non-Git folder. An already registered root is returned unchanged.', 'threshold project create --repo "E:/my-project"'],
   'project archive': ['ID | --project ID', 'Hide a Project and its Tasks from the default index and selection menus. Keep files, history and IDs. Active or unresolved Runs must be handled first; this command does not stop workers. Archived Projects cannot start new Tasks or Runs.', 'threshold project archive a1b2'],
   'project restore': ['ID | --project ID', 'Show an archived Project again and allow new work. Preserves its original ID and history. Find archived IDs with status --all --include-archived.', 'threshold project restore a1b2'],
-  board: ['[--project ID]', 'Show the current repository Project, Tasks and shared Run limits. Outside a registered repository, a terminal offers Project selection; scripts specify --project.', 'threshold board'],
+  board: ['[--project ID] [--compact] [--task-ids ID,ID] [--since CURSOR]', 'Show the current repository Project, Tasks and occupancy. Compact view omits previews. Use full Task IDs for filters. Use its cursor for deltas. Outside a registered repository, a terminal offers Project selection; scripts specify --project.', 'threshold board'],
   'task create': ['[--title TEXT] [--instructions TEXT | --instructions-file PATH] [--project ID]', 'Create a Task. A terminal asks for missing title/instructions and lets you select a Project. Scripts must supply flags.', 'threshold task create'],
+  checkpoints: ['--task ID [--before CHECKPOINT_ID] [--limit N] [--id CHECKPOINT_ID]', 'Read checkpoint history newest first, or one full historical summary with --id.', 'threshold checkpoints --task a1b2'],
   'task history': ['--task ID [--after REVISION] [--limit N]', 'Read Task instruction revisions in order, including the previous text, operator attribution and recorded time.', 'threshold task history --task a1b2'],
   'task plan': ['--task ID [--proposal ID --choice LETTER [--note TEXT]]', 'Review the current plan and proposed options, or select a reviewed option for this Task.', 'threshold task plan --task a1b2'],
   'task update': ['--task ID --status in_progress|done --note TEXT [--project ID]', 'Record your Task assessment. This does not stop a Run or grant a Human Decision.', 'threshold task update --task a1b2 --status done --note "Tests passed; delivery checked"'],
-  run: ['[--task ID] [--provider NAME] [--model NAME] [--thinking LEVEL] [--context-window TOKENS] [--max-output-tokens TOKENS] [--turn-timeout SECONDS] [--attach [--wake-on-peer]] [--objective TEXT] [--workspace PATH] [--skill PATH] [--extension PATH] [--mcp PATH] [--project ID]', 'Start a fresh Pi session. In a terminal, choose missing Task/provider/model and optional Run-local capability paths. Scripts/--json must supply task/provider/model. Default: background work, return immediately, exit after Pi settles. Background --turn-timeout defaults to 1800 seconds from the initial prompt, including model/tool loops; 0 disables it. No automatic finalization occurs. Not valid with --attach. --attach waits for further input until run stop. Add --wake-on-peer to let addressed peer evidence wake this Run when idle. Detaching never changes the startup policy. Repeat skill/extension/mcp flags to compose; MCP takes a JSON configuration file, independent launches use only the files selected for that Run. Credentials come from Pi config/service environment. Model settings apply only to this new Run. Thinking defaults to low; token settings default to Pi. Explicit values must fit the model configuration. Unsupported settings fail; openai-codex cannot set an output cap. See status --run ID for requested and startup-effective values.', 'threshold run --attach'],
+  run: ['[--task ID] [--provider NAME] [--model NAME] [--thinking LEVEL] [--context-window TOKENS] [--max-output-tokens TOKENS] [--turn-timeout SECONDS] [--attach [--wake-on-peer [--peer-wake-limit N]]] [--objective TEXT] [--workspace PATH] [--skill PATH] [--extension PATH] [--mcp PATH] [--project ID]', 'Start a fresh Pi session. In a terminal, choose missing Task/provider/model and optional Run-local capability paths. Scripts/--json must supply task/provider/model. Default: background work, return immediately, exit after Pi settles. Background --turn-timeout defaults to 1800 seconds from the initial prompt, including model/tool loops; 0 disables it. No automatic finalization occurs. Not valid with --attach. --attach waits for further input until run stop. Add --wake-on-peer to let addressed peer evidence wake this Run when idle. The default is 3 automatic wakes per client input. Detaching never changes the startup policy. Repeat skill/extension/mcp flags to compose; MCP takes a JSON configuration file, independent launches use only the files selected for that Run. Credentials come from Pi config/service environment. Model settings apply only to this new Run. Thinking defaults to low; token settings default to Pi. Explicit values must fit the model configuration. Unsupported settings fail; openai-codex cannot set an output cap. See status --run ID for requested and startup-effective values.', 'threshold run --attach'],
   'run attach': ['ID | --run ID', 'Observe and talk to an existing live Run. Enter sends input; /detach or Ctrl+C leaves the view without stopping the worker. Working input is queued at a Pi tool boundary; idle input starts another round. Does not extend a background Run lifetime. Non-TTY and --json return one public-activity snapshot without consuming stdin. Activity is bounded, in memory only, and unavailable after service restart.', 'threshold run attach c3d4'],
   'run stop': ['ID | --run ID', 'Interrupt one Run. Its exit does not establish descendant or external-effect state. Does not stop the service.', 'threshold run stop c3d4'],
   'run recover': ['ID --confirm-reusable --note TEXT [--project ID]', 'Release an unknown Run\'s worktree only after you independently checked that the old worker is gone and the workspace is reusable. Accepts a unique Run prefix (or --run ID); --project scopes lookup. The resolved full ID is shown. Records a client confirmation; does not stop a process, restore a conversation, establish external effects or change the unknown outcome. Repeating keeps the original recovery note/time.', 'threshold run recover a1b2 --confirm-reusable --note "Checked old worker is gone and workspace is reusable"'],
@@ -41,7 +42,7 @@ const commands = {
 export const commandNames = Object.keys(commands);
 const groups = [
   ['Start here', [['setup', 'Configure a model and API key'], ['service start', 'Start service in the background'], ['project create', 'Choose a project folder'], ['task create', 'Give the project a task'], ['run --attach', 'Choose a task and start chatting'], ['status', 'See where the work stands']]],
-  ['Work together', [['tui', 'Open the optional terminal UI'], ['run attach ID', 'See and talk to a live worker'], ['task update', 'Record a work assessment'], ['message read / send', 'Exchange project notes'], ['board', 'See tasks and runs together']]],
+  ['Work together', [['tui', 'Open the optional terminal UI'], ['run attach ID', 'See and talk to a live worker'], ['task update', 'Record a work assessment'], ['checkpoints', 'Inspect earlier Task summaries'], ['message read / send', 'Exchange project notes'], ['board', 'See tasks and runs together']]],
   ['Stop something', [['run stop ID', 'One worker'], ['service stop', 'Service and managed workers']]],
   ['When needed', [['project archive/restore', 'Put away or return to a project'], ['service status', 'Inspect service availability'], ['serve', 'Foreground service / diagnostics'], ['run recover ID', 'Release manually checked stale occupancy'], ['decision', 'Human decision for fake_deploy'], ['--json', 'Machine-readable output'], ['--home PATH', 'Choose another data directory'], ['--version', 'Show the installed version']]],
 ];
@@ -72,7 +73,7 @@ export function display(value, options = {}) {
     ...(options.interactions?.[run.id] ? ['  '+t('accent', options.interactions[run.id])+' '+t('dim', '/ live snapshot')] : []),
     ...(compact && run.objective ? ['  '+t('', excerpt(run.objective, 2))] : []),
     ...(run.error ? ['  '+t('error', run.error)] : []),
-    ...(run.workspace_recovery ? ['  '+t('dim', 'Workspace manually confirmed reusable; old outcome unknown.')]
+    ...(run.workspace_recovery || run.workspaceReleased ? ['  '+t('dim', 'Workspace manually confirmed reusable; old outcome unknown.')]
       : run.status === 'unknown' ? ['  '+t('warn', 'Unresolved exit holds this worktree.'), f.command(`threshold status --run ${id(run.id)}`)] : []),
     ...(run.workspace_path ? ['  '+t('dim', run.workspace_path)] : [])];
   const messageRows = message => [f.title(`#${message.id}`, `${message.source}${message.from_run_id ? ' / run '+id(message.from_run_id) : ''}${message.target_run_id ? ' / to run '+id(message.target_run_id)+' / '+message.delivery_state : ''}${message.created_at ? ' / '+message.created_at : ''}`), t('', message.body), ''];
@@ -107,6 +108,17 @@ export function display(value, options = {}) {
   if (Object.hasOwn(value, 'proposal') && Object.hasOwn(value, 'current')) return t('', describePlanReview(value));
   if (value.revisions) return [section('Task instruction history'), ...(value.revisions.length ? value.revisions.flatMap(r => [
     f.title(`v${r.revision - 1} → v${r.revision}`, `${r.updated_by} / ${r.updated_at}`), f.pair('Previous', r.previous_instructions), f.pair('Updated', r.instructions)]) : [t('dim', 'No revisions on this page.')])].join('\n');
+  if (value.view === 'compact' && value.project) return [
+    f.title(value.project.name, value.delta ? 'changes' : value.reset ? 'cursor reset / snapshot' : 'snapshot'),
+    t('dim', value.tasks.length+' of '+value.totalTasks+' Tasks / '+value.omittedTasks+' omitted'),
+    ...value.tasks.flatMap(task => [f.title(task.title, id(task.id)),
+      t('', task.status+' / v'+task.revision+' / '+task.messageInbox.count+' messages'+(task.latestRun?.hasError ? ' / inspect error' : '')),
+      ...(task.latestRun ? runRows(task.latestRun, true) : []),
+      ...task.unsettledRuns.filter(r => r.id !== task.latestRun?.id).flatMap(r => runRows(r, true))]),
+    ...(value.otherUnsettledRuns.length ? [section('Other occupied workspaces'),
+      ...value.otherUnsettledRuns.flatMap(r => [t('dim','Task '+id(r.task_id)), ...runRows(r,true)])] : []),
+    t('dim', 'Home / '+value.resources.unsettled+' unsettled / '+value.resources.started+' historical starts'),
+    f.pair('Cursor', value.cursor)].join('\n');
   if (value.project && value.resources) return [f.title(value.project.name, 'project '+id(value.project.id)), t('dim', value.project.repo_path),
     ...archiveRows(value.project),
     section(value.tasks.length ? 'Work' : 'No Tasks yet'),
@@ -145,6 +157,15 @@ export function display(value, options = {}) {
     f.command(value.projects.length === 1 ? `threshold board --project ${id(value.projects[0].id)}` : value.projects.length ? 'threshold board' : 'threshold project create'),
     ...(value.tasks.some(task => value.projects.some(project => project.id === task.project_id && !project.archived_at)) ? [f.command('threshold run --attach')] : []),
     f.command('threshold status --all --include-archived')].join('\n');
+  if (value.checkpoints) return [f.title('Checkpoint history', 'task '+id(value.taskId)),
+    ...value.checkpoints.flatMap(c => [f.pair(c.created_at, 'run '+id(c.run_id)), t('', c.preview+(c.truncated ? '...' : '')),
+      f.command(`threshold checkpoints --task ${id(c.task_id)} --id ${c.id}`)]),
+    ...(value.nextBefore ? [f.command(`threshold checkpoints --task ${id(value.taskId)} --before ${value.nextBefore}`)] : [t('dim','End of history.')])].join('\n');
+  if (value.checkpoint && !value.task) {
+    const c = value.checkpoint;
+    return [f.title('Historical checkpoint', c.id), f.pair('Run', c.run_id), f.pair('Saved', c.created_at),
+      t('', c.summary), section('Git at checkpoint'), t('dim', JSON.stringify(c.git,null,2))].join('\n');
+  }
   if (value.messages) return [f.title('Messages', 'task '+id(value.taskId)), '', ...value.messages.flatMap(messageRows),
     t('dim', `${value.messages.length} message(s) shown. ${value.hasMore ? 'More available.' : 'No further messages at this observation.'}`),
     ...(value.hasMore ? [f.command(`threshold message read --task ${id(value.taskId)} --after ${value.nextAfter}`)] : []),
@@ -183,6 +204,21 @@ export function display(value, options = {}) {
     for (const change of (value.capabilityChanges ?? []).slice(-5)) rows.push(f.pair(change.kind+' '+change.action,
       change.status+' / '+change.path+' / '+(change.finished_at ?? change.requested_at), change.status === 'applied' ? 'dim' : 'warn'));
     rows.push(t('dim', 'Independent launches choose their own files. /fresh reuses the reviewed selection.'), section('Runtime observation'));
+    const wake = value.peerWake, evidence = value.executionEvidence;
+    if (wake) rows.push(f.pair('Peer wake', wake.wakeOnPeer
+      ? `${wake.remainingWakes ?? '?'} / ${wake.limit} left, ${wake.blockedReason ?? 'eligible'}` : 'disabled'),
+      f.pair('Deliveries', `${wake.pendingMessages} messages + ${wake.pendingEnds} exits pending, ${wake.unconfirmedMessages + wake.unconfirmedEnds} unconfirmed`),
+      f.pair('Last accepted message', wake.lastAcceptedMessageId ?? 'none', 'dim'));
+    if (evidence) {
+      const s = evidence.summary, ctx = s?.context;
+      rows.push(f.pair('Recorded outputs', `${evidence.checkpoints} checkpoints / ${evidence.outboundMessages} messages`));
+      if (evidence.endDelivery) rows.push(f.pair('Exit notice', evidence.endDelivery));
+      if (s) rows.push(f.pair('Last turn', `${s.lastTurn ?? 'unobserved'} / ${s.settled} settled / ${s.modelErrors} model errors / ${s.toolCalls} tool calls`),
+        f.pair('Start HEAD', s.startHead ?? 'unobserved'), f.pair('End HEAD', s.endHead ?? 'unobserved'));
+      if (ctx) rows.push(f.pair('Context estimate', `${ctx.tokens ?? '?'} / ${ctx.contextWindow ?? '?'} tokens (${ctx.percent ?? '?'}%) at ${ctx.observedAt}`),
+        f.pair('Compactions', `${ctx.compactions} / last: ${ctx.lastCompaction ?? 'unobserved'} / ${ctx.turnsSinceCompaction} Pi turns since reset`));
+      rows.push(t('dim', 'Observations alone do not establish authorship, review or successful tests.'));
+    }
     const observed = value.runtimeObservation;
     if (!observed) rows.push(t('dim', 'Not held in this service process.'));
     else {

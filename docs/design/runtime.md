@@ -15,6 +15,12 @@ Two Runs can work on the same Task using separate worktrees. For example, a revi
 
 A checkpoint is a worker’s account of progress with a Git observation at that time. A later Run can inspect the current files and rerun the test. Finishing a Run records its exit. Changing the Task assessment takes a separate update.
 
+## Reading changes at Project scale
+
+The full Board remains available. Compact reads query indexed summaries directly. The service's SQLite connection uses transaction-local updates to a temporary generation counter and keeps one value per touched Task. An opaque cursor scopes that counter to the running service, Project and task selection. A restart invalidates it. A compact response always carries the current Project occupancy, including unresolved workspaces outside the selection.
+
+A final Run observation and any requested exit delivery are committed with the Run's end state. The sender cannot redirect an exit notice. The service records attempted delivery before prompting Pi, leaving an uncertain attempt visible across restart. Live context estimates remain optional. The stored end summary and historical checkpoints are observations, with no implied outcome or permission.
+
 ## What starts the next turn
 
 A Run can leave a finding in a Task inbox or address it to a specific Run in the same Project. The service records the sender and recipient. An interactive Run started with `--wake-on-peer` can receive addressed evidence when idle. Pi accepting delivery and the receiver verifying the claim are separate observations. An ended Run leaves the message for later inspection. [Peer delivery](../user-guide.md#wake-an-idle-run-with-a-peers-evidence)

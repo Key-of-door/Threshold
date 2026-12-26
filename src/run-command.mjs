@@ -49,7 +49,7 @@ export function describeFresh(draft) {
   const paths = files => files.map(file => file.path).join('\n  ') || '(none)';
   return [`Previous Run: ${draft.previousRunId}`, `Task: ${draft.taskTitle} / ${draft.taskId} / v${draft.revision}`,
     `Model: ${draft.provider}/${draft.model}  Settings: ${JSON.stringify(draft.modelSettings)}`,
-    `Workspace: ${draft.workspacePath}`, `Wake on peer: ${draft.wakeOnPeer ? 'on' : 'off'}`,
+    `Workspace: ${draft.workspacePath}`, `Wake on peer: ${draft.wakeOnPeer ? 'on / limit '+(draft.peerWakeLimit ?? 3) : 'off'}`,
     ...Object.entries(draft.capabilities).map(([kind, files]) => `${kind}: ${paths(files)}`),
     'The idle Run will end. Its replacement starts a new session in this worktree using the current Task instructions and no Run-specific objective.'].join('\n');
 }

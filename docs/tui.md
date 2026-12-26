@@ -36,6 +36,7 @@ Use `--project` to scope Task/Run lookup. Choose either `--task` or `--run`, not
 
 - **Project Board:** browse Tasks, recent activity summaries and unresolved Runs; create Tasks or archive/restore Projects.
 - **Task:** read instructions, checkpoint and inbox, record a work assessment with a note, or configure a fresh Run.
+  On the Checkpoint tab, choose **Checkpoint history** to browse earlier summaries and the Git snapshot saved with each one. **Older checkpoints** pages backwards. **Return to latest** restores the live view.
   Messages and checkpoints retain their source. They are narratives to check against the workspace, not test results.
 - **New Run:** choose its objective, existing workspace, model, thinking, context/output ceilings, execution mode
   and explicit Skill/Extension/MCP configuration paths (one per line). Configuration belongs to this Run. Under **Run → Inspect / configuration**, an idle interactive Run can attach Skill or MCP paths and detach individual entries.
@@ -51,6 +52,7 @@ Use `--project` to scope Task/Run lookup. Choose either `--task` or `--run`, not
   Use `/task` to edit this Task's shared instructions. Enter adds a line in the Task editor and **Save Task instructions** or Ctrl+S saves a revision.
   Use `/plan` in an idle Run to request alternatives. When the options arrive, open **Review plan options**, add an optional constraint and choose a letter. After reviewing, you can also use **Command** and enter `/plan choose B Preserve the public API`. If the Task already has a plan, `/plan` shows it and `/plan propose` asks for alternatives.
   Use `/goal` in an idle interactive Run to keep working on the current Task across turns. The Run header shows the mode, turn count and reason. Use `/goal status` for the full note, `/pause` to let the current turn finish, or `/stop` to end the worker. Sending ordinary input also pauses automatic continuation.
+  In New Run, enable **Wake when addressed by a peer Run** to set an optional wake limit (default 3). The Run header shows the remaining allowance and delivery counts. Inspect shows checkpoint and message totals, last turn, observed HEADs and available Pi context estimates.
   Use `/fresh` to review the current Run's model, worktree, peer-wake policy and selected files. **Stop and start fresh Run** replaces the idle worker and opens the new Run.
 - **Git:** inspect the chosen workspace's status, tracked staged/unstaged diff or a small text file. Workspace and
   observation time stay visible; checkpoint Git describes a historical observation.

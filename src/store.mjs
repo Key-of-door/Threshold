@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import { boardReader } from './board.mjs';
 import { taskPlans } from './task-plans.mjs';
 const now = () => new Date().toISOString();
 const unsettled = "(status IN ('starting','running') OR (status='unknown' AND workspace_recovery_json IS NULL))";
@@ -9,7 +10,7 @@ export function openStore(path) {
   try {
   db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
   const version = db.prepare('PRAGMA user_version').get().user_version;
-  if (version > 13) throw new Error('Database is newer than this service');
+  if (version > 14) throw new Error('Database is newer than this service');
   if (version === 0) db.exec(`BEGIN IMMEDIATE;
     CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, repo_path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
     CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL, instructions TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'in_progress');
@@ -76,6 +77,18 @@ export function openStore(path) {
     CREATE UNIQUE INDEX plan_pending ON task_plans(task_id) WHERE status='proposed';
     CREATE UNIQUE INDEX plan_current ON task_plans(task_id) WHERE status IN ('active','needs_review');
     PRAGMA user_version=13; COMMIT;`);
+  if (version < 14) db.exec(`BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS run_evidence (
+      run_id TEXT PRIMARY KEY REFERENCES runs(id), summary_json TEXT NOT NULL,
+      end_delivery TEXT CHECK(end_delivery IN ('pending','unconfirmed','accepted'))
+    );
+    CREATE INDEX IF NOT EXISTS runs_by_task ON runs(task_id);
+    CREATE INDEX IF NOT EXISTS runs_by_starter ON runs(started_by_run_id);
+    CREATE INDEX IF NOT EXISTS checkpoints_by_task ON checkpoints(task_id);
+    CREATE INDEX IF NOT EXISTS checkpoints_by_run ON checkpoints(run_id);
+    CREATE INDEX IF NOT EXISTS messages_by_sender ON messages(from_run_id);
+    PRAGMA user_version=14; COMMIT;`);
+  const projectBoard = boardReader(db, unsettled);
   const effectiveCaps = db.prepare("SELECT selection_json FROM capability_changes WHERE run_id=? AND status='applied' ORDER BY id DESC LIMIT 1");
   const messageRows = 'SELECT m.*, d.target_run_id, d.reply_to_message_id, d.delivery_state FROM messages m LEFT JOIN peer_deliveries d ON d.message_id=m.id';
   const readRun = row => row ? { ...row,
@@ -229,6 +242,30 @@ export function openStore(path) {
         return { ...row, project_id: task.project_id, source: runId ? 'agent' : 'client' };
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     },
+    deliveryCounts(runId) {
+      const messages = db.prepare(`SELECT count(*) FILTER (WHERE delivery_state='pending') AS pendingMessages,
+        count(*) FILTER (WHERE delivery_state='unconfirmed') AS unconfirmedMessages,
+        max(message_id) FILTER (WHERE delivery_state='accepted') AS lastAcceptedMessageId
+        FROM peer_deliveries WHERE target_run_id=?`).get(runId);
+      const ends = db.prepare(`SELECT count(*) FILTER (WHERE e.end_delivery='pending') AS pendingEnds,
+        count(*) FILTER (WHERE e.end_delivery='unconfirmed') AS unconfirmedEnds
+        FROM runs r JOIN run_evidence e ON r.id=e.run_id WHERE r.started_by_run_id=?`).get(runId);
+      return { ...messages, ...ends };
+    },
+    claimEnds(runId, limit) {
+      const ids = db.prepare(`UPDATE run_evidence SET end_delivery='unconfirmed' WHERE run_id IN
+        (SELECT r.id FROM runs r JOIN run_evidence e ON r.id=e.run_id
+          WHERE r.started_by_run_id=? AND e.end_delivery='pending' ORDER BY r.rowid LIMIT ?)
+        RETURNING run_id`).all(runId, limit);
+      return ids.map(({ run_id }) => {
+        const r = this.run(run_id);
+        return { source: 'run_ended', run_id, task_id: r.task_id, ended_at: r.ended_at, exit_code: r.exit_code,
+          workspace_path: r.workspace_path, hasError: Boolean(r.error), stopReason: r.execution?.stopReason ?? null };
+      });
+    },
+    acceptEnds(ids) {
+      db.prepare("UPDATE run_evidence SET end_delivery='accepted' WHERE run_id IN (SELECT value FROM json_each(?)) AND end_delivery='unconfirmed'").run(JSON.stringify(ids));
+    },
     claimPeerMessages(runId) {
       // One writer. Commit the uncertainty marker before crossing the Pi process boundary.
       const ids = db.prepare(`UPDATE peer_deliveries SET delivery_state='unconfirmed' WHERE message_id IN
@@ -244,6 +281,26 @@ export function openStore(path) {
       const rows = db.prepare(messageRows+' WHERE m.task_id=? AND m.id>? ORDER BY m.id LIMIT ?').all(taskId, after, limit + 1);
       const messages = rows.slice(0, limit).map(row => ({ ...row, project_id: task.project_id, source: row.from_run_id ? 'agent' : 'client' }));
       return { scope: 'task', taskId, messages, nextAfter: messages.at(-1)?.id ?? after, hasMore: rows.length > limit };
+    },
+    readCheckpoints(taskId, { id = null, before = null, limit = 10 } = {}) {
+      requiredTask(taskId);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20)
+        throw Object.assign(new Error('Checkpoint limit must be 1 to 20'), { status: 400 });
+      const find = key => {
+        const row = db.prepare('SELECT rowid,* FROM checkpoints WHERE task_id=? AND id=?').get(taskId,key);
+        if (!row) throw Object.assign(new Error('Checkpoint not found on this Task'), { status: 404 });
+        return row;
+      };
+      if (id !== null) {
+        if (before !== null) throw Object.assign(new Error('Use id or before'), { status: 400 });
+        const { rowid, git_json, ...row } = find(id);
+        return { checkpoint: { ...row, source: 'agent_summary', git: JSON.parse(git_json) } };
+      }
+      const bound = before === null ? Number.MAX_SAFE_INTEGER : find(before).rowid;
+      const rows = db.prepare(`SELECT id,task_id,run_id,created_at,substr(summary,1,180) preview,
+        length(summary)>180 truncated FROM checkpoints WHERE task_id=? AND rowid<? ORDER BY rowid DESC LIMIT ?`).all(taskId,bound,limit+1);
+      const checkpoints = rows.slice(0,limit).map(row => ({ ...row, source: 'agent_summary', truncated: Boolean(row.truncated) }));
+      return { taskId, checkpoints, nextBefore: rows.length > limit ? checkpoints.at(-1).id : null };
     },
     checkpoint(taskId, runId, summary, git) {
       requiredTask(taskId);
@@ -272,7 +329,10 @@ export function openStore(path) {
       if (run.status !== 'unknown') throw Object.assign(new Error('Only an unknown Run can have its workspace recovered; use run stop for an active worker'), { status: 409 });
       return run;
     },
-    board(projectId) {
+    board(projectId, query = new URLSearchParams()) {
+      return projectBoard(requiredProject(projectId), query, () => this.fullBoard(projectId));
+    },
+    fullBoard(projectId) {
       const project = this.project(projectId);
       if (!project) throw Object.assign(new Error('Project not found'), { status: 404 });
       const clip = value => value && value.slice(0, 500);
@@ -300,10 +360,24 @@ export function openStore(path) {
     saveRunGoal(id, goal) {
       db.prepare("UPDATE runs SET execution_json=json_set(execution_json,'$.goal',json(?)) WHERE id=?").run(JSON.stringify(goal), id);
     },
-    endRun(id, exit, error, stopReason) {
+    evidence(id) {
+      const row = db.prepare('SELECT * FROM run_evidence WHERE run_id=?').get(id);
+      const outputs = db.prepare(`SELECT
+        (SELECT count(*) FROM checkpoints WHERE run_id=?) AS checkpoints,
+        (SELECT id FROM checkpoints WHERE run_id=? ORDER BY rowid DESC LIMIT 1) AS lastCheckpointId,
+        (SELECT count(*) FROM messages WHERE from_run_id=?) AS outboundMessages,
+        (SELECT max(id) FROM messages WHERE from_run_id=?) AS lastOutboundMessageId`).get(id,id,id,id);
+      return { ...outputs, endDelivery: row?.end_delivery ?? null, summary: row ? JSON.parse(row.summary_json) : null };
+    },
+    endRun(id, exit, error, stopReason, summary = null) {
       const execution = this.run(id).execution;
-      db.prepare("UPDATE runs SET status='ended',ended_at=?,exit_code=?,error=?,execution_json=? WHERE id=?")
-        .run(now(), exit.code, error ?? null, execution ? JSON.stringify({ ...execution, ...(stopReason ? { stopReason } : {}) }) : null, id);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare("UPDATE runs SET status='ended',ended_at=?,exit_code=?,error=?,execution_json=? WHERE id=?")
+          .run(now(), exit.code, error ?? null, execution ? JSON.stringify({ ...execution, ...(stopReason ? { stopReason } : {}) }) : null, id);
+        db.prepare('INSERT INTO run_evidence VALUES (?,?,?)').run(id, JSON.stringify(summary), execution?.notifyOnEnd ? 'pending' : null);
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
     },
     decide(taskId, target, decision) {
       requiredTask(taskId);

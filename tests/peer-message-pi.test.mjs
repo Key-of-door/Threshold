@@ -70,6 +70,10 @@ async function exerciseDelivery(wake) {
       initial = await waitForReply(1);
     }
     const a = await wait((await call(`/tasks/${source.id}/runs`, { provider: 'fixture', model: 'sender', objective: 'SOURCE_PRIVATE_CONVERSATION_MARKER' })).id);
+    const evidence = (await call('/runs/'+a.id)).executionEvidence;
+    assert.equal(evidence.summary.context.contextWindow,64000);
+    assert.ok(evidence.summary.context.turnsSinceCompaction >= 1);
+    assert.equal(evidence.outboundMessages,1);
     const messages = (await call(`/tasks/${target.id}/messages`)).messages;
     assert.equal(messages.length, 1); assert.equal(messages[0].body, claim); assert.equal(messages[0].from_run_id, a.id);
     let b;
