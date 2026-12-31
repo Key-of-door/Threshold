@@ -573,7 +573,11 @@ precedence over the installed npm command. Open a fresh terminal, or remove only
   In JSON, the historical count is `runCounts.started` in `status --all` and `resources.started` on Board.
   The former Board limit fields (`maxParallelRuns`, `maxRuns`, `remainingStarts`) are `null`.
 - Stale lock / unknown exit: `threshold service status` shows recorded PIDs and exact marker paths.
-  A present PID is not proof of process identity; an absent PID does not establish that descendants exited.
+  Windows can reuse a PID after a crash or reboot. When the service cannot be reached, the CLI
+  checks the Windows process creation time against the lock and marker timestamps. A confirmed
+  reuse appears as `stale` with `pidReused: true`. Leave the new owner of that PID running.
+  If process identity remains uncertain, inspection reports `unconfirmed` and the CLI refuses
+  to request shutdown. An absent or reused PID does not establish that descendants exited.
   Inspect the old service, workers and workspace before intervention. Remove stale
   `server.lock` / `server.json` only after checking the old service and workers are gone. Never remove
   `project.sqlite`, its WAL/SHM files, `human.key`, or project history as a startup fix. Removing markers does not recover a Run

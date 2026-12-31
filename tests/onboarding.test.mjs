@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -141,6 +141,51 @@ test('stale markers are reported without deleting state or starting a second ser
   assert.equal((await serviceState(dir)).state, 'stale');
   await assert.rejects(invoke(dir, 'service', 'start'), e => /runtime markers remain/.test(e.stderr));
   assert.equal(readFileSync(lock, 'utf8'), before);
+});
+
+test('Windows detects a reused service PID without disturbing its owner or retiring markers', {
+  skip: process.platform !== 'win32',
+}, async () => {
+  const home = temp(), lock = join(home, 'server.lock'), info = join(home, 'server.json');
+  const pid = process.pid, old = new Date(Date.now() - process.uptime() * 1000 - 3600000);
+  const listener = createServer((_, res) => { res.writeHead(503); res.end('{}'); });
+  await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${listener.address().port}`;
+  write(lock, { pid, startedAt: old.toISOString() });
+  write(info, { home, pid, url });
+  for (const file of [lock,info]) utimesSync(file, old, old);
+  try {
+    assert.equal((await serviceState(home)).state, 'unconfirmed', 'an occupied port blocks recovery');
+  } finally { await new Promise(resolve => listener.close(resolve)); }
+  const state = await serviceState(home);
+  assert.equal(state.state, 'stale');
+  const [owner] = state.recordedProcesses;
+  assert.equal(owner.pid, pid);
+  assert.equal(owner.exists, true);
+  assert.equal(owner.pidReused, true);
+  assert.ok(Date.parse(owner.processStartedAt) > old.getTime());
+  await assert.rejects(invoke(home, 'service', 'start'), /runtime markers remain/);
+  assert.deepEqual(json(lock), { pid, startedAt: old.toISOString() });
+  assert.deepEqual(json(info), { home, pid, url });
+  assert.ok(!existsSync(join(home, 'project.sqlite')));
+  utimesSync(lock, new Date(), new Date());
+  assert.equal((await serviceState(home)).state, 'unconfirmed', 'a newer file contradicts the old timestamp');
+  write(lock, { pid, startedAt: new Date().toISOString() });
+  assert.equal((await serviceState(home)).state, 'unconfirmed', 'a live process may still be starting');
+});
+
+test('a different service answering on a stale address cannot be adopted or shut down', async () => {
+  const home = temp(), other = temp(), service = await startService({ home, agentDir: home, port: 0 });
+  try {
+    write(join(other, 'server.json'), { pid: process.pid, url: service.url, home: other });
+    write(join(other, 'server.lock'), { pid: process.pid, startedAt: new Date(0).toISOString() });
+    assert.equal((await serviceState(other)).state, 'unconfirmed');
+    await assert.rejects(invoke(other, 'service', 'stop'), /No shutdown was requested/);
+    await assert.rejects(invoke(other, 'service', 'start'), /unconfirmed/);
+    assert.equal((await serviceState(home)).state, 'running');
+    write(join(other, 'server.lock'), { pid: 2147483647 });
+    assert.equal((await serviceState(other)).state, 'unconfirmed', 'conflicting marker PIDs');
+  } finally { await service.close(); }
 });
 
 test('occupied port leaves existing Run state unchanged and does not create a new project database', async () => {

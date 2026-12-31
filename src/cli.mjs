@@ -316,6 +316,7 @@ async function main() {
     } else if (command === 'service stop') {
       if (args.run || args.task) throw new Error('service stop stops the whole service. To stop one worker: threshold run stop ID.');
       const state = await serviceState(home);
+      if (state.state === 'unconfirmed') throw new Error('Service identity or availability is unconfirmed. No shutdown was requested. Check threshold service status.');
       if (state.state === 'stopped' || state.state === 'stale') {
         if (args.json) print({ shuttingDown: false, state: state.state, home });
         else console.log(`Service is not running. Project data is retained.${state.state === 'stale' ? '\nOld runtime markers remain; inspect threshold service status before restarting.' : ''}`);

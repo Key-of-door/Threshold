@@ -120,7 +120,8 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
     if (error.code === 'EEXIST') throw new Error(`Service lock exists: ${lockPath}. Check its PID and any old worker before removing a stale lock.`);
     throw error;
   }
-  writeFileSync(lock, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })); closeSync(lock);
+  const startedAt = new Date().toISOString();
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, startedAt })); closeSync(lock);
   let store, server, url, shuttingDown = false, closing;
   const jobs = new Map(), tokens = new Map();
   const infoPath = join(home, 'server.json');
@@ -483,6 +484,7 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
           if (includeArchived !== null && !['true', 'false'].includes(includeArchived)) throw problem(400, 'includeArchived must be true or false');
           // Keep the status index (also used by status --all --json) unchanged.
           res.setHeader('X-Threshold-Version', serviceVersion);
+          res.setHeader('X-Threshold-Instance', `${process.pid}/${startedAt}`);
           return reply(200, { ...store.statusIndex(includeArchived === 'true'), runCounts: runCounts() });
         }
         if (method === 'GET' && path === '/models') {

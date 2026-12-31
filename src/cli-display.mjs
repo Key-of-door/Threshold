@@ -97,7 +97,9 @@ export function display(value, options = {}) {
       : value.state === 'stopped' ? [t('dim', 'No service discovered from runtime markers; missing markers do not prove process exit.'), f.command('threshold service start')]
       : [t('warn', value.state === 'stale' ? 'Old runtime markers remain. Check old workers before removing only the two marker files below; keep project data.'
         : 'Availability is unconfirmed. Inspect the recorded process before restarting. Do not remove markers yet.'),
-        ...(value.recordedProcesses ?? []).map(process => f.pair(`PID ${process.pid}`, process.exists ? 'Exists / identity not verified' : 'Not found at this observation')),
+        ...(value.recordedProcesses ?? []).map(process => f.pair(`PID ${process.pid}`, process.pidReused
+          ? `Reused / current process started ${process.processStartedAt} after the lock. Leave it running.`
+          : process.exists ? 'Exists / identity not verified' : 'Not found at this observation')),
         ...(value.runtimeMarkers ?? []).map(path => t('dim', path)),
         t('dim', 'PID presence does not establish child-process exit or external effects.'),
         t('', 'After checking old workers and resolving stale markers: start the service, then inspect unresolved Runs.'),

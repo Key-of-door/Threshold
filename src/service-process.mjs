@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { join, resolve } from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 export function readServiceInfo(home) {
   try { return JSON.parse(readFileSync(join(home, 'server.json'), 'utf8')); }
@@ -10,6 +12,18 @@ function alive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
 }
+// Only probe the exceptional path. A healthy service never starts PowerShell.
+async function reusedOwner(home, pid) {
+  if (process.platform !== 'win32') return;
+  try {
+    const shell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const script = fileURLToPath(new URL('./windows-pid-reuse.ps1', import.meta.url));
+    const { stdout } = await promisify(execFile)(shell, ['-NoProfile', '-NonInteractive', '-File', script,
+      '-ServiceHome', resolve(home), '-RecordedPid', String(pid)], { windowsHide: true, timeout: 4000 });
+    const stamp = stdout.trim();
+    if (/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z$/.test(stamp)) return stamp;
+  } catch { /* Restricted shell, missing process metadata or timeout: stay unconfirmed. */ }
+}
 export async function serviceState(home) {
   const info = readServiceInfo(home);
   let lock;
@@ -17,16 +31,30 @@ export async function serviceState(home) {
     recordedProcesses: [...new Set([lock?.pid, info?.pid].filter(pid => Number.isInteger(pid) && pid > 0))].map(pid => ({ pid, exists: alive(pid) })) });
   try { lock = JSON.parse(readFileSync(join(home, 'server.lock'), 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') return { state: 'unconfirmed', home, ...evidence() }; }
+  if (info && lock && lock.pid !== info.pid) return { state: 'unconfirmed', home, ...evidence() };
   if (info && alive(info.pid)) {
     try {
       const response = await fetch(new URL('/status', info.url), { signal: AbortSignal.timeout(1500), redirect: 'error' });
       const data = await response.json();
+      // A different service can acquire the old port as well as the old PID.
+      const instance = response.headers.get('x-threshold-instance');
+      if (instance && instance !== `${info.pid}/${lock?.startedAt}`) return { state: 'unconfirmed', home, ...evidence() };
       if (response.ok && Array.isArray(data.projects) && Array.isArray(data.tasks))
         return { state: 'running', home, ...info, serviceVersion: response.headers.get('x-threshold-version') };
     } catch { /* Process may be starting or unresponsive. Do not infer it is dead. */ }
   }
-  if (alive(lock?.pid) || alive(info?.pid)) return { state: 'unconfirmed', home, ...evidence() };
-  return { state: info || lock ? 'stale' : 'stopped', home, ...(info || lock ? evidence() : {}) };
+  if (!info && !lock) return { state: 'stopped', home };
+  const details = evidence();
+  if (!details.recordedProcesses.some(p => p.exists)) return { state: 'stale', home, ...details };
+  const [owner] = details.recordedProcesses;
+  if (lock?.pid === owner.pid && lock.startedAt) {
+    const processStartedAt = await reusedOwner(home, owner.pid);
+    if (processStartedAt) {
+      Object.assign(owner, { pidReused: true, processStartedAt });
+      return { state: 'stale', home, ...details };
+    }
+  }
+  return { state: 'unconfirmed', home, ...details };
 }
 
 export async function startBackground(cli, args, home) {
