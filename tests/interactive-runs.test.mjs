@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { git } from '../src/git.mjs';
 import { startPi } from '../src/pi.mjs';
 import { startService } from '../src/service.mjs';
+import { serviceState } from '../src/service-process.mjs';
 import { liveActivity } from '../src/run-live.mjs';
 import { attachRun, activityText } from '../src/cli-attach.mjs';
 
@@ -63,10 +64,18 @@ test('opted-in child exit wakes only its starter after release and preserves evi
     const a = (await f.call(path+'/runs',options)).data;
     const [parent] = f.workers;
     const agent = (url,data) => f.call('/agent/'+url,data,parent.env.THRESHOLD_RUN_TOKEN);
+    const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url),'utf8')).version;
+    assert.equal((await serviceState(f.home)).serviceVersion, version);
+    const current = (await agent('task')).data;
+    assert.equal(current.serviceVersion, version);
+    assert.equal(current.currentRun.execution.wakeOnPeer, true);
+    assert.equal(current.currentRun.peerWake.remainingWakes, 1);
+    assert.equal(current.currentRun.peerWake.blockedReason, 'working');
     const start = {taskId:f.task.id,workspacePath:f.other,objective:'child',notifyOnEnd:true};
     const b = (await agent('project/runs',start)).data;
     const child = f.workers[1];
     assert.equal(b.started_by_run_id,a.id);
+    assert.equal((await agent('project/runs/'+b.id)).data.workspaceHeldByRun,true);
     const childToken = child.env.THRESHOLD_RUN_TOKEN;
     const checkpoint = (await f.call('/agent/checkpoints',{summary:'ready for review'},childToken)).data;
     assert.equal((await agent('checkpoints?id='+checkpoint.id)).data.checkpoint.summary,'ready for review');
@@ -98,6 +107,7 @@ test('opted-in child exit wakes only its starter after release and preserves evi
     assert.doesNotMatch(JSON.stringify(exit),/PRIVATE/);
     const result = (await agent('project/runs/'+b.id)).data;
     assert.equal(result.status,'ended');
+    assert.equal(result.workspaceHeldByRun,false);
     assert.equal(result.executionEvidence.endDelivery,'accepted');
     assert.equal(result.executionEvidence.lastCheckpointId,checkpoint.id);
     const summary = result.executionEvidence.summary;
@@ -334,6 +344,10 @@ test('peer batches wait for settlement, preserve sender identity, and fit a thre
     assert.equal(first.from_run_id, b.id);
     assert.equal(second.reply_to_message_id, first.id);
     assert.equal(first.delivery_state, 'pending');
+    assert.equal(first.messageStored, true);
+    assert.equal(first.recipientStatus, 'running');
+    assert.deepEqual(first.recipientWake, { wakeOnPeer: true, eligible: false, blockedReason: 'working', remainingWakes: 3 });
+    assert.ok(!('turnStarted' in first));
     target.onEvent({ type: 'agent_end', willRetry: true }); await delay(5);
     assert.equal(target.inputs.length, 0);
     const waitInputs = async n => {
@@ -403,9 +417,17 @@ test('addressing an opted-out or ended recipient stores the evidence without wak
     const [target, sender] = f.workers;
     const send = body => f.call('/agent/messages', { body, targetRunId: a.id }, sender.env.THRESHOLD_RUN_TOKEN);
     target.settle();
-    assert.equal((await send('while idle')).data.delivery_state, 'pending');
+    const own = (await f.call('/agent/task',undefined,target.env.THRESHOLD_RUN_TOKEN)).data.currentRun;
+    assert.equal(own.execution.wakeOnPeer, false);
+    assert.equal(own.peerWake.remainingWakes, 0);
+    const off = (await send('while idle')).data;
+    assert.equal(off.delivery_state, 'pending');
+    assert.deepEqual(off.recipientWake,{ wakeOnPeer:false, eligible:false, blockedReason:'disabled', remainingWakes:0 });
     await f.call('/runs/'+a.id+'/stop', {});
-    assert.equal((await send('after receiver exit')).data.delivery_state, 'pending');
+    const after = (await send('after receiver exit')).data;
+    assert.equal(after.delivery_state, 'pending');
+    assert.equal(after.recipientStatus, 'ended');
+    assert.equal(after.recipientWake.eligible, false);
     sender.settle();
     const next = (await f.call('/tasks/'+f.task.id+'/runs', {
       provider: 'fixture', model: 'fixture', interactive: true, wakeOnPeer: true,

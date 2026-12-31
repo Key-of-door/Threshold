@@ -2,6 +2,21 @@ import { createHash, randomUUID } from 'node:crypto';
 
 function invalid(message) { throw Object.assign(new Error(message), { status: 400 }); }
 
+// Older services can ignore every query parameter and return HTTP 200 with
+// the full Project. Validate before serializing the result for Pi or scripts.
+export function checkBoardResponse(query, value) {
+  const ids = new Set(query.getAll('taskIds').flatMap(s => s.split(',')));
+  const since = query.has('since');
+  if (!ids.size && !since && query.get('view') !== 'compact') return;
+  const valid = value?.view === 'compact' && typeof value.cursor === 'string' && value.cursor &&
+    Array.isArray(value.tasks) && Array.isArray(value.otherUnsettledRuns) &&
+    (since ? value.reset === true || value.delta === true : value.delta === false) &&
+    (!ids.size || (value.tasks.every(t => ids.has(t.id)) && (value.delta || value.tasks.length === ids.size)));
+  if (!valid) throw new Error(JSON.stringify({ code: 'COMPACT_BOARD_UNAVAILABLE', retryable: false,
+    message: 'The service did not honor the compact Board contract. Response withheld. Keep the last good cursor.',
+    next: 'Use taskId alone for one Task. Ask the operator to check threshold service status and the running build.' }));
+}
+
 // One connection owns writes. TEMP triggers share their transaction (including
 // rollbacks). Keep one generation per touched task, never an operation history.
 export function boardReader(db, unsettled) {

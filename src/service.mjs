@@ -15,6 +15,8 @@ import { interactiveTurns } from './interactive-turns.mjs';
 import { evidenceRecorder, peerStatus, runSignals } from './run-signals.mjs';
 import { runGoal } from './run-goal.mjs';
 
+// Capture once. The package on disk can be upgraded under a running daemon.
+const serviceVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const problem = (status, message) => Object.assign(new Error(message), { status });
 function requestEnd(job, source) {
   if (job.stopReason) return;
@@ -142,6 +144,17 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
       // Legacy JSON fields: null indicates that no limit applies.
       maxParallelRuns: null, maxRuns: null, remainingStarts: null });
     const board = (projectId, query) => ({ ...store.board(projectId, query), resources: resources() });
+    // Project observations only. Do not mutate saved execution settings or
+    // infer that releasing this Run's reservation makes the worktree free now.
+    const agentRun = run => ({
+      ...run,
+      execution: run.execution && { ...run.execution, wakeOnPeer: Boolean(run.execution.wakeOnPeer) },
+      workspaceHeldByRun: ['starting','running'].includes(run.status) || (run.status === 'unknown' && !run.workspace_recovery),
+    });
+    const agentContext = (id, workspace) => {
+      const state = context(id, workspace);
+      return { ...state, serviceVersion, recentRuns: state.recentRuns.map(agentRun) };
+    };
     const sameProjectTask = (run, taskId) => {
       if (store.task(taskId).project_id !== store.task(run.task_id).project_id) throw problem(403, 'Task belongs to another Project');
       return taskId;
@@ -391,13 +404,17 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             jobs.get(run.id).goal?.pause('plan_selection_required', 'Plan options are ready for the operator to choose.');
             return reply(200, proposal);
           }
-          if (method === 'GET' && path === '/agent/task') return reply(200, { ...context(run.task_id, run.workspace_path), currentRun: store.run(run.id) });
+          if (method === 'GET' && path === '/agent/task') {
+            const current = store.run(run.id);
+            return reply(200, { ...agentContext(run.task_id, run.workspace_path),
+              currentRun: { ...agentRun(current), peerWake: peerStatus(store, current, jobs.get(run.id)) } });
+          }
           if (method === 'GET' && path === '/agent/project/board') {
             const taskId = requestUrl.searchParams.get('taskId');
             if (taskId) {
               if (['view','taskIds','since'].some(k => requestUrl.searchParams.has(k))) throw problem(400, 'Read a Task or a Board, not both.');
               sameProjectTask(run, taskId);
-              return reply(200, { ...context(taskId, taskId === run.task_id ? run.workspace_path : undefined), messages: readMessages(taskId) });
+              return reply(200, { ...agentContext(taskId, taskId === run.task_id ? run.workspace_path : undefined), messages: readMessages(taskId) });
             }
             return reply(200, board(store.task(run.task_id).project_id, requestUrl.searchParams));
           }
@@ -418,19 +435,27 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             const selected = store.run(projectRun[1]);
             if (!selected) throw problem(404, 'Run not found');
             sameProjectTask(run, selected.task_id);
-            return reply(200, { ...selected, ...runSignals(store, selected, jobs.get(selected.id)), currentGit: { ...observeGit(selected.workspace_path), workspace_path: selected.workspace_path }, runtimeObservation: jobs.get(selected.id)?.observation });
+            return reply(200, { ...agentRun(selected), ...runSignals(store, selected, jobs.get(selected.id)), currentGit: { ...observeGit(selected.workspace_path), workspace_path: selected.workspace_path }, runtimeObservation: jobs.get(selected.id)?.observation });
           }
           if (path === '/agent/messages' && method === 'GET') return reply(200, readMessages(run.task_id));
           if (path === '/agent/messages' && method === 'POST') {
             const data = await body(req);
             const recipient = data.targetRunId === undefined ? null : store.run(text(data.targetRunId, 'targetRunId', 36));
             const taskId = sameProjectTask(run, data.taskId === undefined ? recipient?.task_id ?? run.task_id : text(data.taskId, 'taskId', 36));
-            return reply(201, sendMessage(taskId, data, run));
+            const saved = sendMessage(taskId, data, run);
+            // Ordinary Task notes return the exact record a later inbox read sees.
+            if (!recipient) return reply(201, saved);
+            // This synchronous snapshot precedes the scheduled dispatch. A
+            // stored message does not imply a model turn or even an attempt.
+            const recipientWake = peerStatus(store, recipient, jobs.get(recipient.id));
+            return reply(201, { ...saved, messageStored: true, recipientStatus: recipient.status,
+              recipientWake: { wakeOnPeer: recipientWake.wakeOnPeer, eligible: recipientWake.eligible,
+                blockedReason: recipientWake.blockedReason, remainingWakes: recipientWake.remainingWakes } });
           }
           if (method === 'GET' && path === '/agent/checkpoints')
             return reply(200, readCheckpoints(sameProjectTask(run, requestUrl.searchParams.get('taskId') ?? run.task_id)));
           if (method === 'GET' && path === '/agent/run-signals')
-            return reply(200, runSignals(store, store.run(run.id), jobs.get(run.id)));
+            return reply(200, { serviceVersion, ...runSignals(store, store.run(run.id), jobs.get(run.id)) });
           if (method === 'POST' && path === '/agent/checkpoints') {
             const data = await body(req);
             return reply(201, store.checkpoint(run.task_id, run.id, text(data.summary, 'summary'), observeGit(jobs.get(run.id).repo)));
@@ -456,6 +481,8 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
         if (method === 'GET' && path === '/status') {
           const includeArchived = requestUrl.searchParams.get('includeArchived');
           if (includeArchived !== null && !['true', 'false'].includes(includeArchived)) throw problem(400, 'includeArchived must be true or false');
+          // Keep the status index (also used by status --all --json) unchanged.
+          res.setHeader('X-Threshold-Version', serviceVersion);
           return reply(200, { ...store.statusIndex(includeArchived === 'true'), runCounts: runCounts() });
         }
         if (method === 'GET' && path === '/models') {
@@ -531,10 +558,12 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
             provider: text(data.provider, 'provider', 100), model: text(data.model, 'model', 200),
             objective: data.objective === undefined ? null : text(data.objective, 'objective', 6000) }, run?.id));
         }
-        const runRoute = path.match(/^\/runs\/([^/]+)(\/(?:stop|live|input|recover|capabilities|fresh|goal))?$/);
+        const runRoute = path.match(/^\/runs\/([^/]+)(\/(?:stop|live|input|recover|capabilities|fresh|goal|collaboration))?$/);
         if (runRoute) {
           const run = store.run(runRoute[1]), job = jobs.get(runRoute[1]);
           if (!run) throw problem(404, 'Run not found');
+          if (method === 'GET' && runRoute[2] === '/collaboration')
+            return reply(200, store.collaboration(run.id, requestUrl.searchParams.get('before')));
           if (runRoute[2] === '/goal') {
             if (method === 'GET') return reply(200, run.execution?.goal ?? { status: 'off', turns: 0 });
             if (method === 'POST') {
@@ -647,5 +676,5 @@ export async function startService({ home, agentDir, port = 8765, workerFactory 
       unlinkSync(infoPath); unlinkSync(lockPath);
     })();
   }
-  return { url, home, agentDir, close };
+  return { url, home, agentDir, serviceVersion, close };
 }

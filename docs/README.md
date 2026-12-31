@@ -9,7 +9,7 @@
 | Understand what survives a Run and who can act | [Runtime design](design/runtime.md) |
 | Follow a busy Project or review checkpoint history | [Compact Board and checkpoints](user-guide.md#follow-a-busy-project) |
 | Find out why a scheduler is waiting | [Wake signals and worker exits](user-guide.md#distinguish-a-finding-from-a-worker-exit) |
-| Upgrade an existing installation | [Alpha.12 release notes](release-alpha12.md) |
+| Upgrade an existing installation | [Alpha.13 release notes](release-alpha13.md) |
 | Choose a Node version on Windows | [Runtime validation](runtime-validation.md) |
 
 Earlier releases and their documentation are available in the [Git tags](https://github.com/Key-of-door/Threshold/tags).

@@ -95,6 +95,15 @@ async function exerciseDelivery(wake) {
     assert.notEqual(a.session_id, b.session_id);
     const receiver = requests.filter(r => r.model === 'receiver');
     assert.equal(receiver.length, 3);
+    const receipt = requests.find(r => r.model === 'sender' && r.messages.some(m => m.role === 'tool'));
+    const output = JSON.stringify(receipt.messages.find(m => m.role === 'tool').content);
+    assert.match(output, /messageStored/);
+    assert.doesNotMatch(output, /turnStarted/);
+    if (wake) {
+      assert.match(output, /recipientWake/);
+      assert.match(output, /eligible/);
+      assert.match(JSON.stringify(receiver.at(-1).messages.at(-1).content), /Pi acknowledged the prompt/);
+    }
     assert.doesNotMatch(JSON.stringify(receiver), /SOURCE_PRIVATE_CONVERSATION_MARKER/);
     assert.ok(receiver.at(-1).messages.some(m => m.role === 'tool' && JSON.stringify(m.content).includes(claim)));
     const sendTool = requests[0].tools.find(tool => tool.function?.name === 'send_message').function;

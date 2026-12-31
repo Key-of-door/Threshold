@@ -21,7 +21,8 @@ export async function serviceState(home) {
     try {
       const response = await fetch(new URL('/status', info.url), { signal: AbortSignal.timeout(1500), redirect: 'error' });
       const data = await response.json();
-      if (response.ok && Array.isArray(data.projects) && Array.isArray(data.tasks)) return { state: 'running', home, ...info };
+      if (response.ok && Array.isArray(data.projects) && Array.isArray(data.tasks))
+        return { state: 'running', home, ...info, serviceVersion: response.headers.get('x-threshold-version') };
     } catch { /* Process may be starting or unresponsive. Do not infer it is dead. */ }
   }
   if (alive(lock?.pid) || alive(info?.pid)) return { state: 'unconfirmed', home, ...evidence() };

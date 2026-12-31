@@ -129,7 +129,8 @@ test('frame: location matches the page, Back restores reading position/selection
     terminal.rows = 30;
     const run = await f.call(`/tasks/${f.task.id}/runs`, { provider: 'fixture', model: 'fixture', interactive: true });
     f.workers[0].settle(); await delay(10); await app.openRun(run.id);
-    assert.equal(app.tui.getFocusedComponent(), app.bottom, 'Run view focuses the explicit input target');
+    assert.equal(app.tui.getFocusedComponent(), app.composer, 'Run view focuses the explicit input target');
+    assert.equal(app.composer.runId, run.id);
     app.runEditor(); app.render();
     assert.match(app.editorHead.render(100).join('\n'), new RegExp(`Send to Run / .*${run.id}`));
     assert.equal(app.doc.inert, true); app.doc.render(100);
@@ -163,13 +164,14 @@ test('Run Command executes on Enter, keeps rejected drafts, and shares the Inspe
     const worker = f.workers[0];
     worker.changeCapability = async () => ({ status: 'applied', skills: [] });
     await app.openRun(run.id);
-    assert.equal(app.bottom.selected, 'input');
+    assert.equal(app.tui.getFocusedComponent(), app.composer);
     terminal.input('\r'); await until(() => app.edit && !app.actionPending);
     app.editor.setText('/literal message');
     terminal.input('\x1b'); await until(() => !app.edit && !app.actionPending);
 
     async function openCommand() {
-      app.bottom.selected = 'input';
+      terminal.input('\t'); assert.equal(app.bottom.selected, 'send');
+      terminal.input('\t'); assert.equal(app.bottom.selected, 'input');
       terminal.input('\t'); assert.equal(app.bottom.selected, 'run-command');
       terminal.input('\r'); await until(() => app.edit && !app.actionPending);
     }
@@ -203,11 +205,185 @@ test('Run Command executes on Enter, keeps rejected drafts, and shares the Inspe
     assert.equal(app.edit, null); assert.equal(app.run.capabilities.mcp.length, 0);
     assert.deepEqual(worker.inputs, []);
 
-    app.bottom.selected = 'input'; terminal.input('\r'); await until(() => app.edit && !app.actionPending);
+    terminal.input('\t'); terminal.input('\t'); assert.equal(app.bottom.selected, 'input');
+    terminal.input('\r'); await until(() => app.edit && !app.actionPending);
     assert.equal(app.editor.getExpandedText(), '/literal message');
     terminal.input('\x13'); await until(() => !app.edit && !app.actionPending);
     assert.deepEqual(worker.inputs, ['/literal message']);
   } finally { app.close(); await running; await f.service.close(); }
+});
+
+test('Collaboration follows the direct starter across Tasks and separates delivery, checkpoint, exit and reuse', async () => {
+  const f = await fixture(), store = openStore(join(f.home, 'project.sqlite'));
+  const app = new ThresholdTui({ home: f.home, cwd: f.repo, terminal: new Terminal(), options: { ascii: true } });
+  try {
+    const parent = store.startRun(f.task.id, 'fixture', 'parent');
+    const child = name => store.startRun(f.peer.id, 'fixture', name, null, undefined, join(f.home, name), parent.id);
+    const one = child('first'), two = child('second');
+    const other = store.startRun(f.peer.id, 'fixture', 'unrelated');
+    const msg = store.sendMessage(f.task.id, 'Directed evidence', one.id, parent.id);
+    store.sendMessage(f.task.id, 'Not a directed receipt', one.id);
+    store.sendMessage(f.task.id, 'Sender is not a child', other.id, parent.id);
+    store.checkpoint(f.peer.id, other.id, 'Other Run checkpoint', {});
+    await app.openRun(parent.id);
+    assert.equal(app.team.total, 2);
+    await app.runTab('collaboration');
+    const read = () => app.team.children.find(c => c.id === one.id);
+    assert.equal(read().messageId, msg.id); assert.equal(read().delivery, 'pending');
+    assert.equal(read().ended_at, null); assert.equal(read().checkpointId, null);
+    assert.match(app.doc.render(120).join('\n'), /Directed evidence/);
+    for (const width of [40, 80, 120, 180]) {
+      for (const line of app.doc.render(width)) assert.ok(visibleWidth(line) <= width, line);
+    }
+    assert.doesNotMatch(app.doc.render(120).join('\n'), /Other Run checkpoint|Sender is not a child|Not a directed/);
+    const cp = store.checkpoint(f.peer.id, one.id, 'First child summary', {});
+    store.checkpoint(f.peer.id, two.id, 'Second child summary', {});
+    await app.refresh();
+    assert.equal(read().checkpointId, cp.id); assert.equal(read().ended_at, null);
+    store.endRun(one.id, { code: 0 });
+    store.db.prepare("UPDATE runs SET status='unknown' WHERE id=?").run(two.id);
+    await app.refresh();
+    assert.ok(read().ended_at); assert.equal(read().assessment, 'in_progress');
+    assert.match(app.doc.render(120).join('\n'), /unknown +held/);
+    store.recoverWorkspace(two.id, 'independently checked');
+    await app.refresh();
+    assert.match(app.doc.render(120).join('\n'), /unknown +released/);
+    assert.equal(app.team.children[0].status, 'unknown');
+    app.doc.selected = 'child:'+one.id;
+    await app.jumpRun(one.id);
+    assert.equal(app.run.started_by_run_id, parent.id);
+    await app.back();
+    assert.equal(app.page, 'collaboration'); assert.equal(app.run.id, parent.id);
+    assert.equal(app.doc.selected, 'child:'+one.id);
+    for (let i=0; i<31; i++) store.endRun(child('old-'+i).id, { code: 0 });
+    await app.refresh(); assert.equal(app.team.total, 33); assert.equal(app.team.children.length, 32);
+    await app.teamPage(true); assert.deepEqual(app.team.children.map(r => r.id), [one.id]);
+    await assert.rejects(f.call('/runs/'+parent.id+'/collaboration?before='+other.id), /direct child/);
+    await app.teamPage(false); assert.equal(app.team.children.length, 32);
+    app.call = async (path, data) => {
+      assert.equal(data, undefined);
+      if (path.endsWith('/collaboration')) throw Object.assign(new Error('older service'), { status: 404 });
+      return f.call(path);
+    };
+    await app.refresh();
+    assert.equal(app.team.partial, true);
+    assert.equal(read().messageId, msg.id);
+    assert.ok(!app.team.children.some(c => c.id === other.id));
+    assert.match(app.doc.render(80).join('\n'), /Partial view/);
+    // A running process can predate the installed CLI. Older services
+    // ignore view=compact, expose Task-level summaries and lack history.
+    const latest = store.startRun(f.peer.id, 'fixture', 'latest', null, undefined, f.repo, parent.id);
+    const last = store.checkpoint(f.peer.id, latest.id, 'Latest child only', {});
+    app.team.observedAt = 0;
+    app.call = async path => {
+      assert.doesNotMatch(path, /\/checkpoints/);
+      return f.call(path.includes('/board?') ? path.split('?')[0] : path);
+    };
+    await app.refresh();
+    assert.equal(app.team.children.find(r => r.id === latest.id).checkpointId, last.id);
+    assert.notEqual(read().checkpointId, last.id);
+    await app.openBoard(f.project.id);
+    app.doc.selected = 'task:'+f.peer.id; app.render();
+    assert.match(app.bottom.render(120).join('\n'), /Latest child only/);
+  } finally { app.close(); app.tui.stop(); store.close(); await f.service.close(); }
+});
+
+test('native Chat handles paste, literal commands, confirmation, Ctrl+P and separate Run drafts', async () => {
+  const f = await fixture(), terminal = new Terminal();
+  const app = new ThresholdTui({ home: f.home, cwd: f.repo, terminal, options: { ascii: true } });
+  const running = app.start();
+  const input = async data => { terminal.input(data); await until(() => !app.actionPending); };
+  const type = async text => { for (const ch of text) await input(ch); };
+  try {
+    await until(() => app.board && !app.actionPending);
+    const peerPath = join(f.home, 'peer');
+    git(f.repo, 'worktree', 'add', '-b', 'peer', peerPath);
+    const run = await f.call('/tasks/'+f.task.id+'/runs', { provider: 'fixture', model: 'fixture', interactive: true });
+    const peer = await f.call('/tasks/'+f.peer.id+'/runs', { provider: 'fixture', model: 'fixture', interactive: true, workspacePath: peerPath });
+    f.workers.forEach(w => w.settle());
+    await app.openRun(run.id);
+    await type('check'); await input('\n'); await type('one');
+    assert.equal(app.composer.getExpandedText(), 'check\none');
+    await input('\x10'); await type('Peer'); await until(() => app.results.has('run:'+peer.id));
+    await input('\r'); assert.equal(app.run.id, peer.id);
+    assert.equal(app.composer.getExpandedText(), '');
+    await type('two'); await input('\x1b');
+    assert.equal(app.run.id, run.id); assert.equal(app.composer.getExpandedText(), 'check\none');
+    await input('\r');
+    assert.deepEqual(f.workers[0].inputs, ['check\none']); assert.deepEqual(f.workers[1].inputs, []);
+    assert.equal(app.composer.getExpandedText(), '');
+    for (const width of [40, 80, 120]) {
+      app.bottom.render(width);
+      const buttons = app.bottom.hits.filter(h => ['send','input','run-command'].includes(h.action.id));
+      assert.equal(buttons.length, 3);
+      assert.ok(buttons.every(h => h.x >= 0 && h.x+h.width <= width));
+    }
+    const edit = app.bottom.hits.find(h => h.action.id === 'input');
+    app.bottom.handleMouse({ type: 'click', button:'left', x:edit.x, y:edit.y });
+    await until(() => app.edit && !app.actionPending);
+    assert.equal(app.edit.key, 'input:'+run.id);
+    await input('\x1b');
+    await type('/st'); await input('\t'); assert.equal(app.composer.getExpandedText(), '/stop');
+    await input('\r'); assert.equal(app.form.kind, 'stop'); assert.equal(app.bottom.selected, 'cancel');
+    await input('\x1b'); assert.ok(!f.workers[0].stopped);
+    await input('\x1b[200~/stop\x1b[201~');
+    assert.equal(app.composer.command, false);
+    assert.deepEqual(f.workers[0].inputs, ['check\none']);
+    await input('\x13'); await type('//goal'); await input('\r');
+    await type('/pause'); await input('\x1b'); await input('\r');
+    assert.deepEqual(f.workers[0].inputs, ['check\none','/stop','/goal','/pause']);
+    await type('/goal status'); await input('\r');
+    assert.equal(f.workers[0].inputs.length, 4);
+    await type('/task'); await input('\r'); assert.match(app.edit.title, /Edit Task instructions/);
+    await input('\x1b'); await input('\x10'); await input('\x1b');
+    assert.equal(app.tui.getFocusedComponent(), app.composer);
+    await app.openRun(peer.id);
+    assert.equal(app.composer.getExpandedText(), 'two');
+    const gate = app.gate; let requests = 0;
+    app.gate = new WriteGate(async () => { requests++; throw Object.assign(new Error('unconfirmed'), { uncertain: true }); });
+    await input('\r'); await input('\r');
+    assert.equal(requests, 1); assert.equal(app.composer.getExpandedText(), 'two');
+    await app.refresh(); assert.equal(requests, 1); assert.ok(app.bottom.has('retry:input:'+peer.id));
+    app.gate = gate;
+  } finally { app.close(); await running; await f.service.close(); }
+});
+
+test('compact Board deltas retain older occupied Runs, filter and jump back, fold only complete successful tool groups', async () => {
+  const f = await fixture(), terminal = new Terminal();
+  const app = new ThresholdTui({ home: f.home, cwd: f.repo, terminal, options: { ascii: true } });
+  const store = openStore(join(f.home, 'project.sqlite'));
+  const running = app.start();
+  try {
+    const old = store.startRun(f.task.id, 'fixture', 'old');
+    store.db.prepare("UPDATE runs SET status='unknown' WHERE id=?").run(old.id);
+    const newer = store.startRun(f.task.id, 'fixture', 'new');
+    store.endRun(newer.id, { code: 0 });
+    await until(() => app.board && !app.actionPending);
+    await app.refresh();
+    const extra = await f.call('/tasks', { projectId: f.project.id, title: 'Added later', instructions: 'Extra' });
+    await app.refresh();
+    assert.equal(app.board.delta, true); assert.ok(app.doc.has('task:'+extra.id));
+    assert.ok(app.doc.has('task:'+f.task.id));
+    assert.match(app.doc.render(100).join('\n'), /unknown \/ held/);
+    terminal.input('/'); await until(() => !app.actionPending);
+    for (const ch of 'target') terminal.input(ch);
+    assert.ok(!app.doc.has('task:'+f.peer.id));
+    terminal.input('\r'); terminal.input('r'); await until(() => !app.actionPending);
+    assert.equal(app.run.id, old.id);
+    terminal.input('\x1b'); await until(() => !app.actionPending);
+    assert.equal(app.page, 'board'); assert.equal(app.boardView.query, 'target');
+    terminal.input('\x1b'); await until(() => !app.actionPending);
+    assert.ok(app.doc.has('task:'+f.peer.id));
+    await app.openRun(newer.id);
+    const pair = (cursor, name, failed=false) => [{ cursor, type:'tool_start', name, context:'details' }, { cursor:cursor+1, type:'tool_end', name, failed }];
+    app.live = { available: true, truncated: true, events: [...pair(1,'read'), ...pair(3,'bash'), ...pair(5,'edit',true), { cursor:7, type:'tool_start', name:'pending' }] };
+    app.render();
+    const frame = () => app.doc.render(120).join('\n');
+    assert.match(frame(), /2 tool calls/); assert.match(frame(), /edit \/ error/); assert.match(frame(), /pending/);
+    assert.match(frame(), /Earlier live activity/); assert.doesNotMatch(frame(), /read  details/);
+    app.doc.selected = 'tools:'+newer.id+':1'; app.doc.handleInput('\r'); await until(() => !app.actionPending);
+    assert.match(frame(), /read  details/);
+  } finally { app.close(); await running; store.close(); await f.service.close(); }
 });
 
 test('Board return preserves a nonzero reading position across pending frames and Project switches', async () => {
@@ -215,12 +391,12 @@ test('Board return preserves a nonzero reading position across pending frames an
   const project = { id: 'project-a', name: 'Project A', repo_path: 'E:\\fixture-a' };
   const other = { id: 'project-b', name: 'Project B', repo_path: 'E:\\fixture-b' };
   const resources = { unsettled: 0, maxParallelRuns: null, started: 105, maxRuns: null, remainingStarts: null, defaultTurnTimeoutSeconds: 1800 };
-  const tasks = Array.from({ length: 40 }, (_, i) => ({ id: `task-${i}`, title: `A work ${i}`, status: 'in_progress', messageInbox: { count: 0 }, unsettledRuns: [] }));
+  const tasks = Array.from({ length: 100 }, (_, i) => ({ id: `task-${i}`, title: `A work ${i}`, status: 'in_progress', messageInbox: { count: 0 }, unsettledRuns: [] }));
   const board = { project, resources, tasks };
   let boardRead, release;
   const app = new ThresholdTui({ home: 'unused', terminal, options: { ascii: true }, call: async path => {
-    if (path === '/projects/project-a/board') { if (boardRead) await boardRead; return board; }
-    if (path === '/projects/project-b/board') return { project: other, resources, tasks: [] };
+    if (path === '/projects/project-a/board?view=compact') { if (boardRead) await boardRead; return board; }
+    if (path === '/projects/project-b/board?view=compact') return { project: other, resources, tasks: [] };
     if (path.startsWith('/tasks/')) return { project, task: { ...tasks[20], instructions: 'Read this task' }, recentRuns: [], messageInbox: { count: 0 } };
     throw new Error(path);
   } });
@@ -301,7 +477,9 @@ test('real service: TUI inbox/run inputs stay separate, navigation and exit do n
     const run = await f.call(`/tasks/${f.task.id}/runs`, { provider: 'fixture', model: 'fixture', interactive: true });
     f.workers[0].settle(); await delay(10); await app.openBoard(f.project.id);
     assert.equal(app.board.interactions[run.id], 'waiting for input');
-    app.render(); assert.match(app.doc.render(100).join('\n'), /waiting for input \/ live snapshot/);
+    app.render(); assert.match(app.doc.render(100).join('\n'), /waiting for input/);
+    await app.toggleDensity();
+    assert.match(app.doc.render(100).join('\n'), /waiting for input \/ live snapshot/);
     await app.openRun(run.id);
     app.runEditor(); app.editor.setText('input to actual Run'); await app.saveEdit();
     assert.deepEqual(f.workers[0].inputs, ['input to actual Run']);
@@ -337,6 +515,9 @@ test('new Run form uses existing launch semantics, preserves rejected draft, and
   const app = new ThresholdTui({ home: f.home, cwd: f.repo, call, terminal: new Terminal() });
   try {
     await app.initialize(); await app.openTask(f.task.id); await app.newRun();
+    assert.ok(!app.formBlocks().some(b => b.action?.id === 'field:mcp'));
+    app.formBlocks().find(b => b.action?.id === 'advanced').action.run();
+    assert.ok(app.formBlocks().some(b => b.action?.id === 'field:mcp'));
     app.form.draft.mode = 'background'; app.form.draft.turnTimeoutSeconds = '0'; app.form.draft.objective = 'Independent objective';
     const mcp = join(f.home, 'mcp-selection.json');
     writeFileSync(mcp, JSON.stringify({ mcpServers: { fixture: { command: process.execPath, enabled: false } } }));
@@ -349,6 +530,10 @@ test('new Run form uses existing launch semantics, preserves rejected draft, and
     const firstId = app.run.id; assert.equal((await f.call(`/tasks/${f.task.id}`)).task.instructions, '真实说明\nKeep full instructions.');
     await app.newRun(); assert.equal(app.form.draft.skills, ''); assert.equal(app.form.draft.extensions, '');
     assert.equal(app.form.draft.mcp, '');
+    assert.ok(app.formBlocks().flatMap(b => b.actions ?? []).find(a => a.id === 'start').disabled);
+    await app.chooseWorktree(app.form);
+    assert.ok(app.form.choices.some(c => c.disabled && c.right.text.includes(firstId.slice(0,8))));
+    await app.back();
     app.form.draft.objective = 'Keep this draft after busy workspace error';
     await assert.rejects(start(), /worktree/); assert.equal(app.form.draft.objective, 'Keep this draft after busy workspace error');
     app.form = null; await app.openRun(firstId); assert.equal(app.run.execution.mode, 'background');

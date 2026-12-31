@@ -360,6 +360,27 @@ export function openStore(path) {
     saveRunGoal(id, goal) {
       db.prepare("UPDATE runs SET execution_json=json_set(execution_json,'$.goal',json(?)) WHERE id=?").run(JSON.stringify(goal), id);
     },
+    // Bounded projection of existing records. A Task's latest Run/checkpoint
+    // can belong to a different worker. Join every observation by Run ID.
+    collaboration(id, before = null) {
+      const cursor = before === null ? Number.MAX_SAFE_INTEGER :
+        db.prepare('SELECT rowid FROM runs WHERE id=? AND started_by_run_id=?').get(before, id)?.rowid;
+      if (!cursor) throw Object.assign(new Error('Expected a direct child cursor'), { status: 400 });
+      const size = 32;
+      const rows = db.prepare(`SELECT r.id,r.task_id,t.title,t.status AS assessment,r.status,r.started_at,r.ended_at,
+        r.exit_code,r.error IS NOT NULL AS hasError,r.workspace_path,r.workspace_recovery_json IS NOT NULL AS workspaceReleased,
+        m.id AS messageId,m.created_at AS messageTime,d.delivery_state AS delivery,substr(m.body,1,180) AS messageText,
+        c.id AS checkpointId,c.created_at AS checkpointTime,substr(c.summary,1,180) AS checkpointText
+        FROM runs r JOIN tasks t ON t.id=r.task_id
+        LEFT JOIN messages m ON m.id=(SELECT x.id FROM messages x JOIN peer_deliveries p ON p.message_id=x.id
+          WHERE x.from_run_id=r.id AND p.target_run_id=r.started_by_run_id ORDER BY x.id DESC LIMIT 1)
+        LEFT JOIN peer_deliveries d ON d.message_id=m.id
+        LEFT JOIN checkpoints c ON c.id=(SELECT id FROM checkpoints WHERE run_id=r.id ORDER BY rowid DESC LIMIT 1)
+        WHERE r.started_by_run_id=? AND r.rowid<? ORDER BY r.rowid DESC LIMIT ?`).all(id, cursor, size+1);
+      const children = rows.slice(0, size);
+      const { total } = db.prepare('SELECT count(*) AS total FROM runs WHERE started_by_run_id=?').get(id);
+      return { runId: id, total, children, nextBefore: rows.length > size ? children.at(-1).id : null };
+    },
     evidence(id) {
       const row = db.prepare('SELECT * FROM run_evidence WHERE run_id=?').get(id);
       const outputs = db.prepare(`SELECT

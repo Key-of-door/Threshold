@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { homedir } from 'node:os';
 import { git } from './git.mjs';
+import { checkBoardResponse } from './board.mjs';
 import { defaultHome, display, help, commandNames } from './cli-display.mjs';
 import { terminalOptions, displayError } from './cli-format.mjs';
 import { prompts } from './cli-input.mjs';
@@ -165,6 +166,7 @@ async function main() {
       if (args['task-ids'] !== undefined) query.set('taskIds', args['task-ids']);
       if (args.since !== undefined) query.set('since', args.since);
       const value = await call(`/projects/${project}/board` + (query.size ? '?' + query : ''));
+      checkBoardResponse(query, value);
       const interactions = {};
       if (!args.json && value.view !== 'compact') for (const task of value.tasks) for (const run of task.unsettledRuns ?? []) {
         try { const live = await call(`/runs/${run.id}/live`); if (live.active) interactions[run.id] = live.phase; } catch {}
@@ -194,7 +196,7 @@ async function main() {
       const { startService } = await import('./service.mjs');
       const service = await startService({ home, port, agentDir: args['agent-dir'] ?? join(homedir(), '.pi', 'agent') });
       print({ listening: service.url, home });
-      if (process.connected) process.send({ ready: { url: service.url, agentDir: service.agentDir, pid: process.pid } }, () => {});
+      if (process.connected) process.send({ ready: { url: service.url, agentDir: service.agentDir, pid: process.pid, serviceVersion: service.serviceVersion } }, () => {});
       for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { service.close().catch(() => { process.exitCode = 1; }); });
     } else if (command === 'project create') {
       let requested = args.repo;

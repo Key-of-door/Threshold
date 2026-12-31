@@ -1,6 +1,6 @@
 {
   "name": "threshold-lite",
-  "version": "0.2.0-alpha.12",
+  "version": "0.2.0-alpha.13",
   "description": "A small local project service for persistent collaboration across independent Pi agent sessions.",
   "license": "Apache-2.0",
   "repository": {
@@ -35,6 +35,7 @@
     "docs/release-alpha10.md",
     "docs/release-alpha11.md",
     "docs/release-alpha12.md",
+    "docs/release-alpha13.md",
     "docs/tui.md",
     "docs/README.md",
     "docs/design/runtime.md",

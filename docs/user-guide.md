@@ -2,7 +2,7 @@
 
 Use `threshold --help` for the command list and `threshold run --help` for a specific command.
 
-Threshold TUI v0.1 is an optional interface alongside the CLI. After `threshold service start`, run
+The [Threshold TUI](tui.md) is an optional interface alongside the CLI. After `threshold service start`, run
 `threshold tui` to enter it. Both interfaces use the same service/home and Project history; you can keep
 using CLI commands. See the [TUI guide](tui.md) for input targets, keyboard/mouse behavior and current limits.
 
@@ -421,6 +421,8 @@ Read the destination Task's messages to inspect `from_run_id`, `target_run_id`, 
 
 ### Follow a busy Project
 
+After an upgrade, compare `threshold --version` with `threshold service status`. The latter reports the running build when available. A daemon can keep the old code in memory while new workers load a newer extension from disk. A tool error with `AGENT_ROUTE_UNAVAILABLE` means the service lacks that route. Wake policy may still be enabled. A compact read that returns `COMPACT_BOARD_UNAVAILABLE` withheld an incompatible response. Keep the last valid cursor, inspect one Task by `taskId` if necessary and ask the operator to check the service before retrying.
+
 ```sh
 threshold board --project PROJECT_ID --compact --json
 threshold board --project PROJECT_ID --task-ids TASK_ID_A,TASK_ID_B --json
@@ -438,6 +440,10 @@ Keep the returned `cursor` with the exact Project and filter. On the next read p
 Checkpoint pages contain up to 20 previews, newest first. Follow `nextBefore` until null. Pass a full checkpoint ID with `--id` for the saved summary and historical Git observation. `read_checkpoints({ taskId, before, limit })` and `read_checkpoints({ taskId, id })` provide the same reads within the Project. Omitting taskId selects the current Task. Existing Task reads still return the latest checkpoint.
 
 ### Distinguish a finding from a worker exit
+
+In `read_task`, `currentRun.execution.wakeOnPeer` is the configured policy. `currentRun.peerWake` describes eligibility at observation time. An active Run can report `wakeOnPeer: true` and `eligible: false` while working. A disabled policy reports zero remaining wakes and `blockedReason: "disabled"`. Missing data from an older service means unknown.
+
+On a successful `send_message`, `messageStored` confirms the inbox write. For a directed message, `recipientStatus` and `recipientWake` describe the recipient at send time. A null wake snapshot means there was no directed recipient or the service supplied no observation. An accepted prompt can be handled without a model turn. A child can send a finding while still holding its worktree. The [optional scheduler](https://github.com/Key-of-door/Threshold-capability#coordinating-long-work) can inspect `workspaceHeldByRun`. False only releases that Run's claim. Check the current Board for other occupants.
 
 An interactive scheduler with peer wakes enabled can request `notifyOnEnd: true` on a background `start_run` call. The service binds that notification to the initiating Run. A `run_ended` record becomes eligible after the child's end record commits and its workspace reservation clears. A later worker may already have reserved that workspace. Check the child's exit code, error and actual outputs. Startup failures and interrupted workers also warrant review. An unknown exit never generates an end notice.
 
@@ -512,7 +518,7 @@ Closing the client leaves the service and worker running. A paused goal stays pa
 
 ### Change skills and MCP during an interactive Run
 
-Wait for **waiting for input**. In the TUI, choose **Command** beside **Send input to this Run**, type a command and press Enter. In the attached CLI, type the same command at the prompt. The path after the kind is taken as one argument, including spaces.
+Wait for **waiting for input**. In TUI v0.2 Chat, type a command and press Enter. You can also use **Command**. In the attached CLI, type the same command at the prompt. The path after the kind is taken as one argument, including spaces.
 
 ```text
 /cap attach skill E:\my project\skills\review\SKILL.md
@@ -521,7 +527,7 @@ Wait for **waiting for input**. In the TUI, choose **Command** beside **Send inp
 /cap detach mcp E:\my project\pycharm.json
 ```
 
-The TUI offers **Attach skill**, **Attach mcp** and per-file detach actions under **Run → Inspect / configuration**. From another terminal use `threshold capability attach --run ID --skill ABSOLUTE_PATH` or `threshold capability detach --run ID --mcp ABSOLUTE_PATH`. Each accepts one file, using either flag. A Skill directory containing `SKILL.md` also works.
+The TUI offers **Attach skill**, **Attach mcp** and per-file detach actions under **Run → Inspect**. From another terminal use `threshold capability attach --run ID --skill ABSOLUTE_PATH` or `threshold capability detach --run ID --mcp ABSOLUTE_PATH`. Each accepts one file, using either flag. A Skill directory containing `SKILL.md` also works.
 
 - The selection changes inside the same Pi worker and session. The operation itself makes zero model calls. Send your next input normally. A busy worker returns a conflict; submit the change when it settles. Background Runs and executable Extension entries retain their startup selection.
 - A newly attached Skill contributes its guidance on the next turn. `/skill:name` can explicitly invoke an active Skill. After detach, earlier text and tool results remain in the conversation; the next turn identifies the current selection and treats prior detached guidance as history. Detaching before the next turn also cancels the pending guidance.
@@ -541,8 +547,8 @@ a repository's instruction file has automatically been loaded.
 Finish the current work or intentionally stop it with `threshold service stop` (this stops managed
 workers), then back up the closed service home. Run `npm install -g threshold-lite@alpha`, check
 `threshold --version`, and use `threshold service start`. Keep the same `--home` and, if used,
-`--agent-dir`. Starting the alpha.12 service upgrades the database to schema 14. Use the
-pre-upgrade backup to return to an older release. [Upgrade instructions](release-alpha12.md#upgrade)
+`--agent-dir`. Alpha.13 retains schema 14 from alpha.12. Use the pre-upgrade backup to return
+to an older schema. [Upgrade instructions](release-alpha13.md#upgrade)
 
 If you temporarily defined a PowerShell `function threshold` to run a source checkout, it still takes
 precedence over the installed npm command. Open a fresh terminal, or remove only that function with

@@ -1,7 +1,7 @@
 import { resolve, basename } from 'node:path';
 import { realpath, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { ProcessTerminal, TuiAltScreen, Editor, VStack, ScrollView, matchesKey, isKeyRelease,
+import { ProcessTerminal, TuiAltScreen, Editor, Input, VStack, ScrollView, matchesKey, isKeyRelease,
   KeybindingsManager, TUI_KEYBINDINGS, getKeybindings, setKeybindings, Text } from '@earendil-works/pi-tui';
 import { display } from './cli-display.mjs';
 import { format, readable } from './cli-format.mjs';
@@ -13,9 +13,13 @@ import { serviceState, startBackground } from './service-process.mjs';
 import { serviceClient, resolveId, projectAtCwd, runDraft, runPayload, gitRead, workspaceObservation, workspaceFile, WriteGate } from './tui-client.mjs';
 import { DocumentView, textBlock as T, action as A, actionRow as R, item, section, heading, fields, tabs, bar, columns, rule } from './tui-components.mjs';
 
+import { active, compactBoard, withPhases, observedChildren, taskRuns, matchRank, toolGroups } from './tui-observations.mjs';
+import { compactBlocks, collaborationBlocks, boardRows } from './tui-views.mjs';
+import { RunComposer } from './tui-composer.mjs';
+
 const short = id => id?.slice(0, 8) ?? '?';
-const active = run => ['starting', 'running'].includes(run?.status);
-const unresolved = run => active(run) || run?.status === 'unknown' && !run.workspace_recovery;
+const runPages = ['run', 'collaboration', 'inspect'];
+const boardDefaults = () => ({ query: '', filter: 'All', expanded: false });
 const two = n => String(n).padStart(2, '0');
 // Compact local display; record details and Run Inspect retain the exact recorded instant.
 const when = iso => {
@@ -41,6 +45,8 @@ export class ThresholdTui {
     this.drafts = new Map(); this.form = null; this.edit = null; this.pendingRead = false; this.service = null; this.git = null; this.catalog = null;
     this.scrolls = new Map(); this.selections = new Map(); this.currentKey = null; this.restoreSelection = null; this.focusReset = true;
     this.boardSnapshots = new Map(); this.expandedTimes = new Set();
+    this.expandedTools = new Set(); this.boardViews = new Map(); this.boardView = boardDefaults();
+    this.checkpoints = new Map(); this.teamPages = []; this.returnTo = []; this.composer = null;
     this.glyphs = options.ascii ? ascii : unicode; this.dot = options.ascii ? ' / ' : ' · ';
     const f = format(options);
     this.style = (tone, text) => {
@@ -56,20 +62,31 @@ export class ThresholdTui {
     this.tui = new TuiAltScreen(terminal, true, undefined, { mouse: !args['no-mouse'], copyOnSelect: true,
       scrollToEndIndicator: () => this.style('accent', '[ New activity / click to return to end ]'),
       copySelection: process.platform === 'win32' ? text => this.copyText(text) : undefined });
-    const view = () => new DocumentView(this.style, fn => this.invoke(fn), { glyphs: this.glyphs });
+    const view = () => new DocumentView(this.style, fn => {
+      if (this.find?.kind === 'filter') this.closeFind(false);
+      this.invoke(fn);
+    }, { glyphs: this.glyphs });
     this.bar = view(); this.top = view(); this.doc = view(); this.bottom = view(); this.footer = view(); this.editorHead = view(); this.measure = view();
     for (const z of [this.top, this.doc, this.bottom]) { z.onBoundary = step => this.focusStep(z, step); z.onFocus = () => this.tui.setFocus(z); }
     this.doc.onMove = y => {
       if (y < this.scroll.scrollTop) this.scroll.scrollTo(y);
       else if (y >= this.scroll.scrollTop + this.scroll.viewportHeight) this.scroll.scrollTo(y - this.scroll.viewportHeight + 1);
-      this.tui.requestRender();
+      if (['board', 'collaboration'].includes(this.page) && !this.form) this.render();
+      else this.tui.requestRender();
     };
     this.scroll = new ScrollView(this.doc, { primary: true, follow: 'none', scrollbar: 'auto' });
     this.editor = new Editor(this.tui, { borderColor: text => this.style('accent', text),
       selectList: { selectedPrefix: t => t, selectedText: t => t, description: t => t, scrollInfo: t => t, noMatch: t => t } });
     this.editor.disableSubmit = true;
     this.editor.onChange = () => { if (this.edit) this.drafts.set(this.edit.key, this.editor.getExpandedText()); };
-    this.editorActions = view();
+    this.editorActions = view(); this.suggestions = view(); this.results = view();
+    this.resultsScroll = new ScrollView(this.results, { primary: true, follow: 'none', scrollbar: 'auto' });
+    this.results.onMove = y => {
+      const s = this.resultsScroll;
+      if (y < s.scrollTop) s.scrollTo(y);
+      else if (y >= s.scrollTop + s.viewportHeight) s.scrollTo(y - s.viewportHeight + 1);
+      this.tui.requestRender();
+    };
     this.tui.addInputListener(data => this.input(data));
   }
   async copyText(text) {
@@ -124,14 +141,18 @@ export class ThresholdTui {
       }
     }
   }
-  close() { this.writePendingAtClose ||= this.gate.pending; this.closed = true; clearInterval(this.timer); this.abort.abort(); this.resolveDone?.(); }
+  close() { this.writePendingAtClose ||= this.gate.pending; this.closed = true; clearInterval(this.timer); clearTimeout(this.previewTimer); this.abort.abort(); this.resolveDone?.(); }
   routeKey(page = this.page) {
     return [page, ['board', 'projects'].includes(page) ? this.project?.id : '', page === 'task' ? this.task?.task.id : '',
-      ['run', 'inspect'].includes(page) ? this.run?.id : ''].join(':');
+      runPages.includes(page) ? this.run?.id : ''].join(':');
   }
   // Each route keeps its own scroll position and selected action, so Back returns to where reading stopped.
   setPage(page) {
     if (this.currentKey) this.selections.set(this.currentKey, this.doc.selected);
+    if (!runPages.includes(page)) { this.composer = null; this.team = null; }
+    if (page === 'projects') {
+      this.returnTo = []; this.run = null; this.task = null; this.live = null; this.project = null; this.board = null;
+    }
     this.page = page; this.route++; this.error = ''; this.notice = ''; this.edit = null; this.form = null;
     this.currentKey = this.routeKey();
     let scroll = this.scrolls.get(this.currentKey);
@@ -144,6 +165,8 @@ export class ThresholdTui {
   }
   async openBoard(id) {
     this.project = this.index.projects.find(p => p.id === id) ?? this.project;
+    this.boardView = this.boardViews.get(id) ?? boardDefaults();
+    this.boardViews.set(id, this.boardView);
     // Keep this Project's last observed content while refreshing. A one-line Loading frame
     // would clamp the cached ScrollView to zero before the full Board arrives.
     this.board = this.boardSnapshots.get(id) ?? null;
@@ -155,15 +178,64 @@ export class ThresholdTui {
     this.tab = tab; this.run = null; this.live = null; this.setPage('task'); await this.refresh();
   }
   async openRun(id, inspect = false) {
-    if (id !== this.run?.id) { this.run = { id }; this.live = null; }
-    this.setPage(inspect ? 'inspect' : 'run'); await this.refresh();
+    if (id !== this.run?.id) {
+      this.run = { id }; this.live = null; this.team = null; this.teamPages = []; this.composer = null;
+    }
+    await this.runTab(inspect === true ? 'inspect' : inspect || 'run');
+  }
+  async runTab(page) {
+    this.setPage(page); await this.refresh();
+  }
+  async jumpRun(id) {
+    if (id === this.run?.id && this.page === 'run') return;
+    this.rememberLocation('run', id);
+    await this.openRun(id);
+  }
+  rememberLocation(destination, id) {
+    this.returnTo.push({ destination, id, scrollTop: this.scroll.scrollTop,
+      page: this.page, run: this.run?.id, task: this.task?.task.id, project: this.project?.id,
+      tab: this.tab, pages: [...this.teamPages] });
+    if (this.returnTo.length > 40) this.returnTo.shift();
+  }
+  async teamPage(older) {
+    if (older) this.teamPages.push(this.team.nextBefore);
+    else this.teamPages.pop();
+    this.route++; this.scroll.scrollToStart(); await this.refresh();
+  }
+  async readTeam(run, context, page) {
+    try {
+      if (!this.legacyTeam) {
+        const before = page === 'collaboration' && this.teamPages.at(-1);
+        try { return await this.call('/runs/'+run.id+'/collaboration'+(before ? '?before='+encodeURIComponent(before) : '')); }
+        catch (error) { if (error.status !== 404) throw error; this.legacyTeam = true; }
+      }
+      // On older servers reuse the last observed children between live polls.
+      // A new inbox record invalidates the snapshot immediately.
+      const lastId = context.messageInbox?.latestId;
+      if (this.team?.runId === run.id && this.team.partial && this.team.lastId === lastId &&
+          Date.now() - this.team.observedAt < 4000) return this.team;
+      const board = await compactBoard(this.call, context.project.id, this.boardSnapshots.get(context.project.id));
+      return { lastId, observedAt: Date.now(), ...await observedChildren(this.call, run, context, board), board };
+    } catch (error) {
+      return { error: 'Collaboration unavailable / '+error.message };
+    }
+  }
+  saveBoard(board) {
+    this.boardSnapshots.delete(board.project.id);
+    this.boardSnapshots.set(board.project.id, board);
+    if (this.boardSnapshots.size > 40) this.boardSnapshots.delete(this.boardSnapshots.keys().next().value);
   }
   async viewHistory({ before, id } = {}) {
     const route = this.route, taskId = this.task.task.id;
     const query = new URLSearchParams({ limit: '8' });
     if (before) query.set('before', before);
     if (id) query.set('id', id);
-    const value = await this.call(`/tasks/${taskId}/checkpoints?${query}`);
+    let value;
+    try { value = await this.call(`/tasks/${taskId}/checkpoints?${query}`); }
+    catch (error) {
+      if (error.status === 404) throw new Error('Checkpoint history unavailable on this service. Latest Task summary retained.');
+      throw error;
+    }
     if (route !== this.route || this.closed) return;
     if (!id) this.historyPage = value;
     this.selectedCheckpoint = value.checkpoint ?? null;
@@ -183,35 +255,36 @@ export class ThresholdTui {
       let data;
       if (page === 'projects') data = await this.call('/status?includeArchived=true');
       else if (page === 'board' && projectId) {
-        data = await this.call(`/projects/${projectId}/board`);
-        const ids = [...new Set(data.tasks.flatMap(t => t.unsettledRuns ?? []).filter(active).map(r => r.id))];
-        data.interactions = Object.fromEntries(await Promise.all(ids.map(async id => {
-          try { const live = await this.call(`/runs/${id}/live`); return [id, live.active ? live.phase : 'no active live observation']; }
-          catch { return [id, 'live observation unavailable']; }
-        })));
+        const board = this.boardView.expanded ? await this.call('/projects/'+projectId+'/board')
+          : await compactBoard(this.call, projectId, this.board);
+        data = await withPhases(this.call, board);
       }
       else if (page === 'task' && taskId) {
         const context = await this.call(`/tasks/${taskId}`);
-        const board = await this.call(`/projects/${context.project.id}/board`);
+        const board = this.boardViews.get(context.project.id)?.expanded
+          ? await this.call('/projects/'+context.project.id+'/board')
+          : await compactBoard(this.call, context.project.id, this.boardSnapshots.get(context.project.id));
         const messages = this.tab === 'messages' ? await this.call(`/tasks/${taskId}/messages?after=${this.messageAfter}&limit=10`) : undefined;
         data = { context, board, messages };
-      } else if (['run', 'inspect'].includes(page) && runId) {
+      } else if (runPages.includes(page) && runId) {
         const run = await this.call(`/runs/${runId}`);
-        const context = await this.call(`/tasks/${run.task_id}`);
-        const live = await this.call(`/runs/${runId}/live?after=0`);
-        data = { run, context, live };
+        const [context, live] = await Promise.all([this.call('/tasks/'+run.task_id), this.call('/runs/'+runId+'/live?after=0')]);
+        const team = page === 'inspect' ? this.team : await this.readTeam(run, context, page);
+        data = { run, context, live, team };
       } else if (page === 'service') data = { service: await serviceState(this.home), index: await this.call('/status?includeArchived=true').catch(() => null) };
       else return;
       if (route !== this.route || this.closed) return;
       if (page === 'projects') this.index = data;
       if (page === 'board') { this.board = data; this.project = data.project; }
       if (page === 'task') { this.task = data.context; this.project = data.context.project; this.board = data.board; if (data.messages) this.messages = data.messages; }
-      if (['board', 'task'].includes(page)) {
-        this.boardSnapshots.delete(this.board.project.id);
-        this.boardSnapshots.set(this.board.project.id, this.board);
-        if (this.boardSnapshots.size > 40) this.boardSnapshots.delete(this.boardSnapshots.keys().next().value);
-      }
-      if (['run', 'inspect'].includes(page)) {
+      if (['board', 'task'].includes(page)) this.saveBoard(this.board);
+      if (runPages.includes(page)) {
+        this.team = data.team;
+        if (data.team?.board) this.saveBoard(data.team.board);
+        if (active(data.run) && this.composer?.runId !== runId) {
+          this.composer = new RunComposer(this, runId);
+          this.focusReset = true;
+        }
         if (this.task?.task.id !== data.context.task.id) { this.messageAfter = 0; this.messageHistory = []; this.messages = null; this.git = null; }
         this.run = data.run; this.live = data.live; this.task = data.context; this.project = data.context.project;
       }
@@ -254,36 +327,51 @@ export class ThresholdTui {
     if (!this.task?.project) throw new Error('Select a Task first.');
     if (this.task.project.archived_at) throw new Error('Restore this Project before starting new work.');
     try { this.catalog = await this.call('/models'); } catch (error) { this.notice = `Model catalog unavailable: ${error.message}. Enter provider/model explicitly.`; }
+    const latest = await compactBoard(this.call, this.task.project.id, this.boardSnapshots.get(this.task.project.id));
+    this.saveBoard(latest);
+    const occupied = latest.tasks.flatMap(t => t.unsettledRuns ?? []);
     const key = `new:${this.task.task.id}`;
-    const draft = this.drafts.get(key) ?? runDraft(this.task.project, this.catalog ?? {}, this.board?.resources.defaultTurnTimeoutSeconds ?? 1800);
-    this.drafts.set(key, draft); this.form = { kind: 'run', key, taskId: this.task.task.id, draft }; this.focusReset = true; this.scroll.scrollToStart(); this.render();
+    const draft = this.drafts.get(key) ?? runDraft(this.task.project, this.catalog ?? {}, latest.resources.defaultTurnTimeoutSeconds ?? 1800);
+    this.drafts.set(key, draft); this.form = { kind: 'run', key, occupied, taskId: this.task.task.id, draft }; this.focusReset = true; this.scroll.scrollToStart(); this.render();
   }
   formBlocks() {
     const form = this.form;
     const blocks = zone('top', heading(form.title ?? `New Run / ${this.task?.task.title}`));
     const field = (key, label, value, empty, run, labelWidth) => item(`field:${key}`, label, run, { value: value || empty, valueTone: value ? 'strong' : 'dim', labelWidth });
     if (form.kind === 'run') {
-      blocks.push(...zone('top', T('Startup draft only. Current Runs unchanged. Paths resolve from '+this.cwd, 'dim')), section('Startup configuration', 'this Run only'));
-      for (const [key, label] of Object.entries(fieldLabels)) {
-        if (key === 'turnTimeoutSeconds' && form.draft.mode === 'interactive') continue;
-        const value = form.draft[key];
-        blocks.push(field(key, label, value, '(none / default)', () => {
-          if (key === 'mode') { form.draft.mode = value === 'interactive' ? 'background' : 'interactive'; return; }
-          this.editText(`${form.key}:${key}`, label, value, text => { form.draft[key] = key === 'objective' ? text : text.trim(); });
-        }, 38));
-      }
+      const d = form.draft;
+      const busy = this.occupant(form, d.workspacePath);
+      const advanced = ['contextWindow', 'maxOutputTokens', 'skills', 'mcp', 'extensions'];
+      const set = advanced.filter(k => d[k]);
+      const expanded = form.advanced ?? set.length > 0;
+      const input = key => {
+        const label = fieldLabels[key], value = d[key];
+        return field(key, label, value, key === 'objective' ? 'Use Task instructions' : '(none / default)', () => {
+          if (key === 'mode') { d.mode = value === 'interactive' ? 'background' : 'interactive'; return; }
+          this.editText(`${form.key}:${key}`, label, value, text => { d[key] = key === 'objective' ? text : text.trim(); });
+        }, advanced.includes(key) ? 38 : 20);
+      };
+      blocks.push(...zone('top', T('Independent startup settings. Existing Runs keep their configuration.', 'dim')),
+        input('objective'), input('mode'), input('thinking'),
+        R(A('models', 'Choose configured model', () => this.chooseModel(form))), input('provider'), input('model'),
+        R(A('worktrees', 'Choose existing worktree', () => this.chooseWorktree(form))), input('workspacePath'));
+      if (busy) blocks.push(T('Held by Run '+short(busy.id)+' / '+busy.status+'. Choose another workspace or refresh the list.', 'warn'));
+      if (d.mode === 'background') blocks.push(input('turnTimeoutSeconds'));
       if (form.draft.mode === 'interactive') blocks.push(
         item('peer-wake', `[${form.draft.wakeOnPeer ? 'x' : ' '}] Wake when addressed by a peer Run`, () => { form.draft.wakeOnPeer = !form.draft.wakeOnPeer; }),
         ...(form.draft.wakeOnPeer ? [field('peerWakeLimit', 'Automatic wakes per client input', form.draft.peerWakeLimit, '3 (default)',
           () => this.editText(form.key+':peerWakeLimit', 'Peer wake limit', form.draft.peerWakeLimit ?? '', value => { form.draft.peerWakeLimit = value.trim(); }), 38)] : []),
         T('Interactive / no turn deadline. Waiting keeps the worktree occupied.', 'dim', { indent: 4 }));
-      blocks.push(R(A('models', 'Choose configured model', () => this.chooseModel(form)), A('worktrees', 'Choose existing worktree', () => this.chooseWorktree(form))));
-      blocks.push(T('Capabilities default to none on a fresh draft; selected paths do not prove loading or execution.\nContext/output are ceilings, not usage or a total Run budget.', 'dim'));
+      blocks.push(T(''), item('advanced', (expanded ? '- Hide' : '+ Show')+' advanced settings', () => { form.advanced = !expanded; },
+        { right: set.length ? 'Selected / '+set.join(', ') : 'Limits, Skills, MCP, Extensions' }));
+      if (expanded) blocks.push(...advanced.map(input),
+        T('One path per line. Extensions load at startup only. Context and output limits are ceilings.','dim'));
+      blocks.push(T('Paths resolve from '+this.cwd+'. Selected files do not establish execution.', 'dim'));
       blocks.push(...zone('bottom', ...this.retryControls(form.key), R(A('start', 'Start Run', async () => {
         const value = await this.write(form.key, `/tasks/${form.taskId}/runs`, runPayload(form.draft, this.cwd));
         this.drafts.delete(form.key); this.form = null;
         if (!this.closed) await this.openRun(value.id);
-      }, !this.connected || this.gate.uncertain.has(form.key)), A('cancel', 'Back / keep draft', () => { this.form = null; this.focusReset = true; }))));
+      }, !this.connected || Boolean(busy) || this.gate.uncertain.has(form.key)), A('cancel', 'Back / keep draft', () => { this.form = null; this.focusReset = true; }))));
     } else if (form.kind === 'plan') {
       const { proposal } = form.review;
       blocks.push(T(describePlanReview(form.review)));
@@ -298,7 +386,7 @@ export class ThresholdTui {
       if (form.runId) blocks.push(...zone('bottom', R(A('ask-plan', 'Ask this Run for alternatives', () => this.reviewPlan(form.taskId, form.runId, true), !this.connected))));
       blocks.push(...zone('bottom', R(A('close-plan', 'Back', () => { this.form = null; this.focusReset = true; }))));
     } else if (form.kind === 'choices') {
-      blocks.push(section('Choices', `${form.choices.length}`), ...form.choices.map(c => item(c.id, c.label, () => { form.pick(c); this.form = form.parent; this.focusReset = true; })));
+      blocks.push(section('Choices', `${form.choices.length}`), ...form.choices.map(c => item(c.id, c.label, () => { form.pick(c); this.form = form.parent; this.focusReset = true; }, { disabled: c.disabled, right: c.right })));
       blocks.push(...zone('bottom', R(A('cancel', 'Back', () => { this.form = form.parent; this.focusReset = true; }))));
     } else {
       if (form.description) blocks.push(...zone('top', T(form.description, 'dim')));
@@ -319,11 +407,21 @@ export class ThresholdTui {
     this.form = { kind: 'choices', title: 'Local model catalog / connectivity not verified', parent, choices, pick: c => { parent.draft.provider = c.model.provider; parent.draft.model = c.model.id; } };
     this.focusReset = true;
   }
+  occupant(form, path) {
+    const normalize = p => process.platform === 'win32' ? resolve(this.cwd, p).toLowerCase() : resolve(this.cwd, p);
+    return path && form.occupied?.find(r => r.workspace_path && normalize(r.workspace_path) === normalize(path));
+  }
   async chooseWorktree(parent) {
+    const latest = await compactBoard(this.call, this.project.id, this.boardSnapshots.get(this.project.id));
+    this.saveBoard(latest);
+    parent.occupied = latest.tasks.flatMap(t => t.unsettledRuns ?? []);
     const text = await gitRead(this.project.repo_path, 'worktree', 'list', '--porcelain');
     const paths = text.split('\n').filter(l => l.startsWith('worktree ')).map(l => l.slice(9));
     this.form = { kind: 'choices', title: 'Existing worktrees / occupancy checked at Run start', parent,
-      choices: paths.map(p => ({ id: p, label: p })), pick: c => { parent.draft.workspacePath = c.id; } };
+      choices: paths.map(p => {
+        const busy = this.occupant(parent, p);
+        return { id: p, label: p, disabled: Boolean(busy), right: busy ? { text: 'Held by '+short(busy.id), tone: 'warn' } : 'Free at last read' };
+      }), pick: c => { parent.draft.workspacePath = c.id; } };
     this.focusReset = true;
   }
   simpleForm(kind, title, fields, defaults, submit, options = {}) {
@@ -342,62 +440,74 @@ export class ThresholdTui {
   }
   runEditor() {
     const id = this.run.id, key = `input:${id}`;
-    this.editText(key, `Send to Run / ${this.project.name} / ${this.task.task.title} / ${id}`, '', async text => {
-      if (!text.trim()) throw new Error('Input is required.');
-      if (!this.live?.active || !active(this.run) || this.live.phase === 'stopping') throw new Error('Run is not accepting input. Draft retained.');
-      await this.write(key, `/runs/${id}/input`, { message: text });
-      this.notice = 'Pi accepted the input; processing is not established.'; await this.refresh();
-    }, { submitLabel: 'Send to this Run', send: true });
+    this.editText(key, `Send to Run / ${this.project.name} / ${this.task.task.title} / ${id}`, '', text => this.sendInput(id, text),
+      { submitLabel: 'Send to this Run', send: true });
+  }
+  async sendInput(id, text) {
+    if (!text.trim()) throw new Error('Input is required.');
+    if (id !== this.run.id || !this.live?.active || !active(this.run) || this.live.phase === 'stopping')
+      throw new Error('Run is not accepting input. Draft retained.');
+    await this.write('input:'+id, '/runs/'+id+'/input', { message: text });
+    this.notice = 'Input accepted by Pi. Processing is unconfirmed.'; await this.refresh();
   }
   runCommandEditor() {
     const id = this.run.id;
     this.notice = ''; this.error = '';
-    this.editText(`command:${id}`, `Command / Run ${id}`, '', async text => {
-      const goal = parseGoalCommand(text);
-      if (goal) {
-        if (goal === 'stop') {
-          await this.write(`stop:${id}`, `/runs/${id}/stop`, {});
-          this.notice = 'Stopped Run '+short(id);
-        } else {
-          const state = goal === 'status' ? await this.call(`/runs/${id}/goal`)
-            : await this.write(`goal:${id}:${goal}`, `/runs/${id}/goal`, { action: goal });
-          this.notice = goalLabel(state);
-        }
-        await this.refresh(); return;
+    this.editText('command:'+id, 'Command / Run '+id, '', text => this.executeRunCommand(id, text),
+      { submitLabel: 'Execute', send: true, commandHint: runCommandUsage });
+  }
+  confirmStop(id) {
+    this.simpleForm('stop', 'Stop this Run?', {}, {}, async (_values, key) => {
+      await this.write(key, '/runs/'+id+'/stop', {});
+      this.notice = 'Stop requested. Await exit observation. Task state unchanged.';
+    }, { key: 'stop:'+id, description: 'Run '+id+'\n'+this.task.task.title+'\n'+this.run.workspace_path, submitLabel: 'Confirm stop' });
+  }
+  async executeRunCommand(id, text) {
+    if (this.run?.id !== id || this.run.execution?.mode !== 'interactive') throw new Error('Choose an interactive Run.');
+    if (!this.connected || !this.live?.active || this.live.phase === 'stopping') throw new Error('Run commands paused. Draft retained.');
+    const goal = parseGoalCommand(text);
+    if (goal) {
+      if (goal === 'stop') {
+        this.confirmStop(id); return;
+      } else {
+        const state = goal === 'status' ? await this.call(`/runs/${id}/goal`)
+          : await this.write(`goal:${id}:${goal}`, `/runs/${id}/goal`, { action: goal });
+        this.notice = goalLabel(state);
       }
-      if (['/plan', '/plan propose'].includes(text.trim())) {
-        await this.reviewPlan(this.run.task_id, id, text.trim() === '/plan propose');
-        return;
-      }
-      if (/^\/plan(?:\s|$)/.test(text.trim())) {
-        const taskId = this.run.task_id;
-        await this.selectPlan(taskId, planChoice(text.trim(), this.reviewedPlan?.taskId === taskId && this.reviewedPlan.proposalId));
-        return;
-      }
-      if (text.trim() === '/task') {
-        const taskId = this.run.task_id;
-        const { task } = await this.call(`/tasks/${taskId}`);
-        const key = `revise:${taskId}:v${task.revision}`;
-        this.drafts.delete(`command:${id}`);
-        this.editText(key, `Edit Task instructions / ${task.title} / v${task.revision}`, task.instructions, async instructions => {
-          const saved = await this.write(key, `/tasks/${taskId}/revisions`, { expectedRevision: task.revision, instructions });
-          this.error = ''; this.notice = `Task instructions saved / v${saved.revision}`; await this.refresh();
-        }, { submitLabel: 'Save Task instructions', send: true });
-        return;
-      }
-      if (text.trim() === '/fresh') {
-        const draft = await this.call(`/runs/${id}/fresh`);
-        this.simpleForm('fresh', 'Review replacement Run', {}, {}, async (_values, key) => {
-          const next = await this.write(key, `/runs/${id}/fresh`, { confirmation: draft.confirmation });
-          await this.openRun(next.id);
-          this.notice = `Previous Run: ${id} / New Run: ${next.id}`;
-        }, { key: `fresh:${id}`, description: describeFresh(draft), submitLabel: 'Stop and start fresh Run' });
-        return;
-      }
-      const command = parseCapabilityCommand(text);
-      if (!command) throw new Error('Unknown Run command. Use the syntax shown below.');
-      await this.changeRunCapability(id, command);
-    }, { submitLabel: 'Execute', send: true, commandHint: runCommandUsage });
+      await this.refresh(); return;
+    }
+    if (['/plan', '/plan propose'].includes(text.trim())) {
+      await this.reviewPlan(this.run.task_id, id, text.trim() === '/plan propose');
+      return;
+    }
+    if (/^\/plan(?:\s|$)/.test(text.trim())) {
+      const taskId = this.run.task_id;
+      await this.selectPlan(taskId, planChoice(text.trim(), this.reviewedPlan?.taskId === taskId && this.reviewedPlan.proposalId));
+      return;
+    }
+    if (text.trim() === '/task') {
+      const taskId = this.run.task_id;
+      const { task } = await this.call(`/tasks/${taskId}`);
+      const key = `revise:${taskId}:v${task.revision}`;
+      this.drafts.delete(`command:${id}`);
+      this.editText(key, `Edit Task instructions / ${task.title} / v${task.revision}`, task.instructions, async instructions => {
+        const saved = await this.write(key, `/tasks/${taskId}/revisions`, { expectedRevision: task.revision, instructions });
+        this.error = ''; this.notice = `Task instructions saved / v${saved.revision}`; await this.refresh();
+      }, { submitLabel: 'Save Task instructions', send: true });
+      return;
+    }
+    if (text.trim() === '/fresh') {
+      const draft = await this.call(`/runs/${id}/fresh`);
+      this.simpleForm('fresh', 'Review replacement Run', {}, {}, async (_values, key) => {
+        const next = await this.write(key, `/runs/${id}/fresh`, { confirmation: draft.confirmation });
+        await this.openRun(next.id);
+        this.notice = `Previous Run: ${id} / New Run: ${next.id}`;
+      }, { key: `fresh:${id}`, description: describeFresh(draft), submitLabel: 'Stop and start fresh Run' });
+      return;
+    }
+    const command = parseCapabilityCommand(text);
+    if (!command) throw new Error('Unknown Run command. Use the syntax shown below.');
+    await this.changeRunCapability(id, command);
   }
   async reviewPlan(taskId, runId, propose = false) {
     const review = await this.call(`/tasks/${taskId}/plan`);
@@ -453,15 +563,48 @@ export class ThresholdTui {
       ...runs.map(r => this.unresolvedItem(r, 'Inspect the old worker and workspace before recovery. Outcome remains unknown.')));
     return blocks;
   }
+  async toggleDensity() {
+    this.boardView.expanded = !this.boardView.expanded;
+    this.route++; this.focusReset = true;
+    await this.refresh();
+    // Retain the selected Task when switching between different row heights.
+    this.doc.render(Math.max(1, this.terminal.columns - 1));
+    const row = this.doc.hits.find(hit => hit.action.id === this.doc.selected);
+    this.scroll.scrollTo(Math.max(0, (row?.y ?? 0) - 2));
+  }
+  changeFilter(filter, query = this.boardView.query) {
+    this.boardView.filter = filter; this.boardView.query = query;
+    this.doc.selected = null; this.restoreSelection = null; this.scroll.scrollToStart(); this.focusReset = true;
+    this.render();
+  }
+  loadPreview() {
+    const task = this.boardTarget?.task, key = task?.checkpointId;
+    if (!key || this.checkpoints.has(key)) return;
+    clearTimeout(this.previewTimer);
+    this.previewTimer = setTimeout(async () => {
+      if (this.closed || this.page !== 'board' || this.boardTarget?.task !== task) return;
+      try {
+        const data = await this.call(`/tasks/${task.id}/checkpoints?limit=1`);
+        const cp = data.checkpoints[0];
+        if (cp?.id === key) this.checkpoints.set(key, cp.preview);
+      } catch { this.checkpoints.set(key, 'Checkpoint preview unavailable. Open Task to inspect.'); }
+      if (this.checkpoints.size > 100) this.checkpoints.delete(this.checkpoints.keys().next().value);
+      if (this.checkpoints.has(key) && this.boardTarget?.task === task) this.render();
+    }, 90);
+  }
   boardBlocks() {
     const b = this.board; if (!b) return [T('Loading Project Board…', 'dim')];
+    if (!this.boardView.expanded) return compactBlocks(this);
     const r = b.resources;
+    const { filter, query } = this.boardView;
+    const { visible } = boardRows(b, filter, query);
     const blocks = zone('top', heading(b.project.name, { right: { text: `project ${b.project.id}`, tone: 'dim' } }), T(b.project.repo_path, 'dim'),
       b.project.archived_at && T('Archived / history retained', 'warn'),
       T(`${r.unsettled} unsettled Runs${this.dot}${r.started} historical starts${this.dot}background default ${r.defaultTurnTimeoutSeconds ?? 'not recorded'}s${this.dot}shared by all Projects in this home`, 'dim'),
-      R(A('create-task', 'Create Task', () => this.createTask(), Boolean(b.project.archived_at)), A('archive', b.project.archived_at ? 'Restore Project' : 'Archive Project', () => this.archiveProject())));
-    blocks.push(section('Work', `${b.tasks.length} Task${b.tasks.length === 1 ? '' : 's'}${this.dot}previews; open a Task for full text`));
-    b.tasks.forEach((task, i) => {
+      R(A('density', 'V Compact', () => this.toggleDensity()), A('create-task', 'Create Task', () => this.createTask(), Boolean(b.project.archived_at)), A('archive', b.project.archived_at ? 'Restore Project' : 'Archive Project', () => this.archiveProject())));
+    blocks.push(section(query || filter !== 'All' ? 'Filter / '+filter+' '+query : 'Work',
+      `${visible.length} of ${b.tasks.length} Tasks${this.dot}open a Task for full text`));
+    visible.forEach(({task}, i) => {
       if (i) blocks.push(T(''));
       blocks.push(item(`task:${task.id}`, task.title, () => this.openTask(task.id), { right: { text: `${task.status}${this.dot}${short(task.id)}`, tone: task.status === 'done' ? 'ok' : 'dim' } }));
       if (task.revision > 1) blocks.push(fields([[`Instructions v${task.revision}`, task.instructionsPreview]], { indent: 4, clip: true }));
@@ -471,7 +614,7 @@ export class ThresholdTui {
       if (!runs.length) blocks.push(T('No Runs yet.', 'dim', { indent: 4 }));
       blocks.push(fields([['Checkpoint', task.checkpoint?.summary ?? 'Not saved yet.', task.checkpoint ? '' : 'dim'], ['Messages', `${task.messageInbox.count} available`]], { indent: 4, clip: true }));
     });
-    if (!b.tasks.length) blocks.push(T('No Tasks yet.'));
+    if (!visible.length) blocks.push(T(b.tasks.length ? 'No matches. Esc clears the filter.' : 'No Tasks yet.'));
     return blocks;
   }
   gitBlocks(git, fallbackWorkspace) {
@@ -493,7 +636,7 @@ export class ThresholdTui {
     const blocks = zone('top', heading(v.task.title, { right: { text: v.task.status, tone: v.task.status === 'done' ? 'ok' : 'accent' } }),
       T(`work assessment${this.dot}${attribution}`, 'dim'), v.project.archived_at && T('Archived Project / historical inspection', 'warn'),
       tabs(['overview', 'checkpoint', 'messages', 'git'].map(tab => A(`tab:${tab}`, `${tab[0].toUpperCase()}${tab.slice(1)}${tab === 'messages' ? ' '+v.messageInbox.count : ''}`, () => this.switchTab(tab))), `tab:${this.tab}`),
-      R(A('new-run', 'Start fresh Run', () => this.newRun(), Boolean(v.project.archived_at)), A('assess', 'Update work assessment', () => this.assessTask())));
+      R(A('new-run', 'New Run', () => this.newRun(), Boolean(v.project.archived_at)), A('assess', 'Update work assessment', () => this.assessTask())));
     if (this.tab === 'overview') {
       const runs = [...v.recentRuns, ...(this.board?.tasks.find(t => t.id === v.task.id)?.unsettledRuns ?? [])].filter((r, i, all) => all.findIndex(x => x.id === r.id) === i);
       blocks.push(columns([
@@ -561,35 +704,52 @@ export class ThresholdTui {
     if (!live?.available) return [T('Live activity is unavailable in this service process. Inspect Task, checkpoint and Git.', 'warn')];
     const blocks = [];
     if (live.truncated) blocks.push(T('Earlier live activity is no longer available. This is a bounded public window.', 'warn'));
-    for (const e of live.events) {
-      if (e.type === 'input') blocks.push(T(''), T(`${g.user} you${this.dot}submitted input`, 'accent'), T(e.text, '', { indent: 2 }));
-      else if (e.type === 'reply') blocks.push(T(''), T(`${g.agent} agent${this.dot}completed public reply`, 'strong'), T(e.text, '', { indent: 2 }));
+    const show = e => {
+      if (e.type === 'input') blocks.push(T(''), T(`${g.user} You`, 'accent'), T(e.text, '', { indent: 2 }));
+      else if (e.type === 'reply') blocks.push(T(''), T(`${g.agent} Agent`, 'strong'), T(e.text, '', { indent: 2 }));
       else if (e.type === 'tool_start') blocks.push(T(`${g.start} ${e.name}${e.context ? '  '+e.context : ''}`, 'dim', { indent: 2 }));
       else if (e.type === 'tool_end') blocks.push(T(`${g.end} ${e.name}${this.dot}${e.failed ? 'error' : 'finished'}`, e.failed ? 'error' : 'dim', { indent: 2 }));
       else blocks.push(T(e.text, e.type === 'error' ? 'error' : 'dim', { indent: 2 }));
+    };
+    for (const e of toolGroups(live.events)) {
+      if (e.type !== 'group') { show(e); continue; }
+      const key = 'tools:'+this.run.id+':'+e.cursor, open = this.expandedTools.has(key);
+      const names = [...new Set(e.events.map(event => event.name))];
+      blocks.push(item(key, e.events.length/2+' tool calls  '+names.join(this.dot), () => {
+        if (open) this.expandedTools.delete(key); else this.expandedTools.add(key);
+      }, { compact: true, right: open ? 'collapse' : 'expand', tone: 'accent' }));
+      if (open) e.events.forEach(show);
     }
     if (!live.events.length) blocks.push(T('No public activity in the current window yet.', 'dim'));
-    blocks.push(T(''), T(`${g.start} tool start${this.dot}${g.end} tool end: summaries only. Completed public replies only; no full tool results or durable transcript.`, 'dim'));
+    blocks.unshift(T('Public window / completed replies and tool summaries only', 'dim'));
     return blocks;
   }
   runBlocks() {
     const r = this.run, live = this.live; if (!r?.task_id) return [T('Loading Run…', 'dim')];
     const wake = live?.peerWake ?? r.peerWake;
-    const phase = live?.available ? live.active ? live.phase ?? 'unavailable' : 'inactive' : null;
+    const phase = live?.available ? live.active ? live.phase ?? 'unavailable' : 'inactive' : 'live unavailable';
+    const mode = r.execution?.mode ?? 'mode unknown', count = this.team?.total;
+    const teamPage = this.page === 'collaboration';
+    const compact = this.terminal.columns < 75;
+    const buttons = [A('detach', 'Task', () => this.openTask(r.task_id)), A('new-run', 'New Run', () => this.newRun(), Boolean(this.project?.archived_at)),
+      ...(active(r) ? [A('stop-run', 'Stop...', () => this.confirmStop(r.id), !this.connected || live?.phase === 'stopping', { tone: 'warn' })] : [])];
     const blocks = zone('top',
-      heading(`${this.dot.trimStart()}${phase ? `${phase}${this.dot}live snapshot` : 'live activity unavailable'}`, { lead: this.fmt().state(r), tone: phase && live.active ? 'accent' : 'dim', right: { text: executionLabel(r.execution), tone: 'dim' } }),
-      T(`${r.provider} / ${r.model} ${this.dot} ${r.workspace_path ?? 'workspace not recorded'}`, 'dim'),
-      T(`Run ${r.id}${live?.available ? `${this.dot}queued ${live.queued}${this.dot}${live.resources.unsettled} unsettled in home` : ''}`, 'dim'),
+      teamPage ? bar([{ text: 'Run '+short(r.id), tone: 'strong' },
+        { text: r.status+(r.error ? ' / error' : ''), tone: r.error ? 'error' : 'dim' }],
+        [{ text: live?.active ? phase : mode, short: live?.active ? phase : '', tone: 'dim' }]) :
+        heading(phase, { lead: this.fmt().state(r), tone: phase === 'waiting for input' ? 'warn' : 'accent',
+        right: [mode, r.model, r.modelSettings?.requested?.thinking, !compact && basename(r.workspace_path ?? '')].filter(Boolean).join(this.dot) }),
+      tabs([A('chat', 'Chat', () => this.runTab('run')),
+        A('team', 'Collaboration'+(count != null ? ' '+count+(this.team.partial ? '+' : '') : ''), () => this.runTab('collaboration')),
+        A('inspect', 'Inspect', () => this.runTab('inspect')), ...buttons],
+        { run: 'chat', collaboration: 'team', inspect: 'inspect' }[this.page]),
       r.execution?.goal && T(goalLabel(r.execution.goal, { detail: false }), r.execution.goal.status === 'paused' ? 'dim' : 'accent'),
       wake?.wakeOnPeer && active(r) && T(wakeLabel(wake),
         wake.unconfirmedMessages || wake.unconfirmedEnds || !wake.remainingWakes ? 'warn' : 'dim'),
-      r.error && T(r.error, 'error'),
-      typeof r.exit_code === 'number' && T(`Observed exit code: ${r.exit_code}`, r.exit_code === 0 ? 'dim' : 'error'),
-      r.execution?.stopReason && T(`Stop reason: ${r.execution.stopReason}`, 'dim'),
-      R(A('inspect', this.page === 'inspect' ? 'Public activity' : 'Inspect / configuration', () => { this.setPage(this.page === 'inspect' ? 'run' : 'inspect'); return this.refresh(); }),
-        A('detach', 'Back to Task', () => this.openTask(r.task_id)), A('new-run', 'Start fresh Run', () => this.newRun(), Boolean(this.project?.archived_at)),
-        ...(active(r) ? [A('stop-run', 'Stop this Run', async () => { await this.write(`stop:${r.id}`, `/runs/${r.id}/stop`, {}); this.notice = 'Stop requested. Await exit observation; Task state unchanged.'; await this.refresh(); }, !this.connected || live?.phase === 'stopping', { tone: 'warn' })] : [])),
-      ...(active(r) ? [...this.retryControls(`stop:${r.id}`), ...this.retryControls(`goal:${r.id}:start`), ...this.retryControls(`goal:${r.id}:pause`)] : []));
+      !teamPage && r.error && T(r.error, 'error'),
+      !teamPage && typeof r.exit_code === 'number' && T('Observed exit code '+r.exit_code, r.exit_code === 0 ? 'dim' : 'error'),
+      !teamPage && r.execution?.stopReason && T('Stop reason / '+r.execution.stopReason, 'dim'),
+      ...(active(r) ? [...this.retryControls('stop:'+r.id), ...this.retryControls('goal:'+r.id+':start'), ...this.retryControls('goal:'+r.id+':pause')] : []));
     if (this.page === 'inspect') {
       blocks.push(T(display(r, { ascii: this.options.ascii, columns: this.terminal.columns })), R(A('run-git', 'Observe this Run workspace', () => this.showGit(r.workspace_path))));
       if (r.execution?.mode === 'interactive' && active(r)) {
@@ -603,14 +763,22 @@ export class ThresholdTui {
         }
       }
     }
-    else blocks.push(...this.activityBlocks(live));
-    if (active(r)) {
+    else if (teamPage) blocks.push(...collaborationBlocks(this));
+    else blocks.push(...this.activityBlocks(live), ...collaborationBlocks(this, true));
+    if (active(r) && this.page === 'run') {
       const accepting = this.connected && live?.active && live.phase !== 'stopping';
-      blocks.push(...zone('bottom', ...this.retryControls(`input:${r.id}`),
-        T(accepting ? `Input goes to run ${short(r.id)} only${this.dot}not the Task inbox` : 'Not accepting input now (disconnected, stopping or no active live observation). Drafts are kept.', accepting ? 'dim' : 'warn'),
-        R(A('input', 'Send input to this Run', () => this.runEditor(), !accepting || this.gate.uncertain.has(`input:${r.id}`), { tone: 'accent' }),
-          ...(r.execution?.mode === 'interactive' ? [A('run-command', 'Command', () => this.runCommandEditor(), !accepting)] : []),
-          ...(this.task?.pendingPlanId ? [A('pending-plan', 'Review plan options', () => this.reviewPlan(r.task_id), !this.connected)] : []))));
+      const target = 'Run '+short(r.id)+' only';
+      const narrow = this.terminal.columns < 56;
+      const inputKey = 'input:'+r.id;
+      blocks.push(...zone('bottom', ...this.retryControls(inputKey),
+        !accepting && T('Sending paused. Drafts retained.', 'warn'),
+        bar([{ text: target, tone: 'accent' }, { text: this.composer?.literal ? 'literal input' : 'queued '+(live?.queued ?? '?'), tone: 'dim' }],
+          [A('send', this.composer?.command ? 'Execute' : 'Send', () => this.composer.submit(), !accepting || !this.composer || this.gate.uncertain.has(inputKey)),
+           A('input', narrow ? 'Edit' : 'Multiline', () => this.runEditor(), !accepting || this.gate.uncertain.has(inputKey)),
+           ...(r.execution?.mode === 'interactive' ? [A('run-command', narrow ? '/' : 'Command', () => this.runCommandEditor(), !accepting)] : [])]),
+        this.task?.pendingPlanId && R(A('pending-plan', 'Review plan options', () => this.reviewPlan(r.task_id), !this.connected))));
+    } else if (active(r) || teamPage && r.status === 'ended') {
+      blocks.push(...zone('bottom', R(A('return-chat', 'Back to Chat', () => this.runTab('run')))));
     } else if (r.status === 'unknown') {
       blocks.push(...zone('bottom', T(r.workspace_recovery ? 'Workspace confirmed reusable; old outcome remains unknown.' : 'Unresolved exit holds this worktree. Independently check the old worker.', 'warn'),
         !r.workspace_recovery && R(A('recover', 'Recover workspace occupancy', () => this.recoverRun()))));
@@ -680,6 +848,90 @@ export class ThresholdTui {
       ...runs.map(r => this.unresolvedItem(r, 'Worker exit unconfirmed.')));
     return blocks;
   }
+  async startFind(kind = 'switch') {
+    const filter = kind === 'filter';
+    const input = new Input({ prompt: filter ? 'Filter / ' : 'Go to / ', placeholder: filter ? 'Title, ID or worktree' : 'Run, Task, Project or action',
+      placeholderStyle: t => this.style('dim', t) });
+    const find = { kind, input, focus: this.tui.getFocusedComponent(), prior: this.doc.selected,
+      query: this.boardView.query, top: this.scroll.scrollTop, board: this.boardSnapshots.get(this.project?.id) };
+    if (filter) input.setValue(find.query);
+    this.find = find; this.resultsScroll.scrollToStart(); this.results.selected = null;
+    this.tui.setFocus(input); this.render();
+    if (!filter && this.project) {
+      try {
+        const board = await compactBoard(this.call, this.project.id, find.board);
+        if (find === this.find) {
+          find.board = board;
+          if (!find.moved) this.results.selected = null;
+          this.render();
+        }
+      } catch { find.warning = 'Project search is limited to the last snapshot.'; this.render(); }
+    }
+  }
+  closeFind(cancel) {
+    const f = this.find;
+    this.find = null;
+    if (f.kind === 'filter') {
+      if (cancel) { this.boardView.query = f.query; this.restoreSelection = f.prior; this.scroll.scrollTo(f.top); }
+      this.tui.setFocus(this.doc);
+    } else this.tui.setFocus(f.focus ?? this.doc);
+    this.render();
+  }
+  renderSwitcher() {
+    const f = this.find, q = f.input.getValue().trim();
+    const rows = [], seen = new Set();
+    const add = (key, name, desc, fn, ...keys) => {
+      if (seen.has(key)) return;
+      const rank = matchRank(q, name, ...keys);
+      if (!Number.isFinite(rank)) return;
+      seen.add(key);
+      rows.push({ rank, block: item(key, name, () => { this.closeFind(false); return fn(); }, { right: desc, compact: true }) });
+    };
+    if (this.project) add('board', 'Project Board', this.project.name, () => this.openBoard(this.project.id));
+    if (runPages.includes(this.page)) {
+      add('team', 'Collaboration', 'This Run', () => this.runTab('collaboration'));
+      add('inspect', 'Inspect', 'Configuration and evidence', () => this.runTab('inspect'));
+      add('chat', 'Chat', 'This Run', () => this.runTab('run'));
+    }
+    const addRun = (r, title) => add('run:'+r.id, title, 'Run '+short(r.id)+this.dot+r.status, () => this.jumpRun(r.id), r.id, r.workspace_path, r.objective);
+    for (const r of this.team?.children ?? []) addRun(r, r.title);
+    for (const r of this.task?.recentRuns ?? []) addRun(r, this.task.task.title);
+    for (const b of this.commandBlocks()) if (b.action && !b.action.disabled) {
+      const a = b.action;
+      add('action:'+a.id, a.label, 'Action', a.run);
+    }
+    for (const task of f.board?.tasks ?? []) {
+      for (const r of taskRuns(task)) addRun(r, task.title);
+      add('task:'+task.id, task.title, 'Task '+short(task.id), () => { this.rememberLocation('task', task.id); return this.openTask(task.id); }, task.id);
+    }
+    for (const p of this.index.projects) add('project:'+p.id, p.name, 'Project '+short(p.id), () => { this.rememberLocation('board', p.id); return this.openBoard(p.id); }, p.id, p.repo_path);
+    rows.sort((a,b) => a.rank-b.rank);
+    this.results.setBlocks(rows.length ? rows.map(row => row.block) : [T('No matching entries. Clear the query to open by ID.', 'dim')]);
+    this.results.focused = true;
+    this.bar.inert = true;
+    this.footer.setBlocks([T(f.warning ?? 'Arrows select    Enter open    Esc return    Older Runs via Open by ID', 'dim')]);
+    this.tui.setLayoutRoot(new VStack([{ component: this.bar, basis: 'auto' }, { component: f.input, basis: 'auto' },
+      { component: this.resultsScroll, basis: 0, grow: 1, minSize: 2 }, { component: this.footer, basis: 'auto', maxSize: 1 }]));
+    this.tui.requestRender();
+  }
+  findInput(data) {
+    const f = this.find, filter = f.kind === 'filter', view = filter ? this.doc : this.results;
+    if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+p')) { this.closeFind(true); return; }
+    if (matchesKey(data, 'enter')) {
+      if (filter) this.closeFind(false);
+      else view.handleInput(data);
+      return;
+    }
+    if (matchesKey(data, 'up') || matchesKey(data, 'down')) {
+      f.moved = true; view.handleInput(data); this.tui.setFocus(f.input); this.render(); return;
+    }
+    f.input.handleInput(data); f.moved = false;
+    if (filter) {
+      this.boardView.query = f.input.getValue(); this.doc.selected = null;
+      this.scroll.scrollToStart();
+    } else { this.results.selected = null; this.resultsScroll.scrollToStart(); }
+    this.render();
+  }
   commandBlocks() {
     const target = this.task?.project ? `${this.task.project.name} / ${this.task.task.title}` : null;
     return [...zone('top', heading('Commands', { right: { text: 'explicit targets', tone: 'dim' } })),
@@ -687,21 +939,44 @@ export class ThresholdTui {
       item('lookup', 'Open Task or Run by ID', () => this.simpleForm('lookup', 'Open by unique ID prefix', { kind: 'task or run', id: 'ID / unique prefix' }, { kind: 'run', id: '' }, async d => {
         if (!['run', 'task'].includes(d.kind.trim())) throw new Error('Choose task or run.');
         const id = await resolveId(this.call, d.kind.trim(), d.id.trim(), this.project?.id);
+        this.rememberLocation(d.kind.trim(), id);
         if (d.kind.trim() === 'run') await this.openRun(id); else await this.openTask(id);
       }, { write: false, submitLabel: 'Open' }), { lines: ['Unique hexadecimal prefix; scoped to the current Project when one is selected.'] }),
-      item('new', 'Start fresh Run', () => this.newRun(), { disabled: !this.task?.project || Boolean(this.project?.archived_at), lines: [target ? `Target Task: ${target}` : 'Select a Task first.'] }),
-      item('service', 'Service', () => { this.setPage('service'); return this.refresh(); }, { lines: ['Home, address, Run counts and unresolved worktrees; explicit start / stop.'] }),
-      item('help', 'Keyboard / mouse / limitations', () => { this.detail = 'Tab / Shift+Tab or arrows: select; Tab at the edge of an area moves to the next area. Enter: activate.\nMouse: click actions, wheel to scroll, drag prose to select/copy.\nCtrl+P or / outside editors: commands. Ctrl+R: refresh. Esc: back.\nEditor: Enter inserts newline; Ctrl+S or explicit button submits; Ctrl+Enter where supported. Tab moves to buttons; Esc keeps draft.\nCtrl+C / Quit: leave UI only; never stop Run/service.\nPageUp/PageDown scroll. Ctrl+Shift+F searches the scrolling document (fixed header/footer areas are not searched).\n--no-mouse disables mouse capture; --no-color and --ascii supported.\n\nDrafts are in this TUI process only; exiting loses unsent drafts.\nLive window is bounded and unavailable after service restart.\nNo token streaming, full tool output, automatic test verification or durable transcript.\nGit/file reads are on demand and tied to a workspace.\nTimes are local wall-clock renderings; raw ISO values remain in Inspect and CLI --json.\nProvider setup remains threshold setup; no credentials are shown here.'; this.setPage('detail'); }),
+      item('new', 'New Run', () => this.newRun(), { disabled: !this.task?.project || Boolean(this.project?.archived_at), lines: [target ? `Target Task: ${target}` : 'Select a Task first.'] }),
+      item('service', 'Service', () => { this.rememberLocation('service'); this.setPage('service'); return this.refresh(); }, { lines: ['Home, address, Run counts and unresolved worktrees; explicit start / stop.'] }),
+      item('help', 'Keyboard / mouse / limitations', () => {
+        this.rememberLocation('detail');
+        this.detail = [
+          'Threshold TUI v0.2', '',
+          'Ctrl+P    Switch Run, Task, Project or action',
+          'Ctrl+R    Refresh the current view',
+          'Esc       Back or cancel, keeping drafts in this process',
+          'Ctrl+C    Quit the view and discard unsent drafts. Workers keep running.',
+          '', 'Board', '/ filters by title, worktree or ID. Enter opens a Task. R opens the indicated Run. V toggles detail.',
+          '', 'Chat', 'Enter or Ctrl+S sends. Shift+Enter, Alt+Enter and Ctrl+J insert a line.',
+          'Interactive Runs accept / commands. Arrows select, Tab completes. Esc makes the draft literal. // sends one slash.',
+          'Multiline opens a separate literal editor. Enter adds a line. Ctrl+S submits.',
+          '', 'Collaboration', 'Open a child to inspect it. Esc returns. Delivery, checkpoints, exit and Task assessment are separate observations.',
+          '', 'Navigation', 'Click or use Tab and the arrows. Enter activates the selection. Drag to select and copy.',
+          'PageUp/PageDown or wheel to scroll. Ctrl+Shift+F searches the scrolling document.',
+          'Use --no-mouse for native selection, --no-color or --ascii for simpler rendering.',
+          '', 'Observations', 'Times are local. Inspect and CLI --json retain recorded values.',
+          'The public activity window only has tool summaries and completed replies. It does not survive service restart.',
+          'Git and files are observed on demand. Test success must be checked independently.',
+          'Use threshold setup to configure providers.',
+        ].join('\n');
+        this.setPage('detail');
+      }),
       item('quit', 'Quit view', () => this.close(), { lines: ['Leaves the UI only. Workers and the service keep running.'] })];
   }
   blocks() {
     if (this.form) return this.formBlocks();
     if (this.page === 'board') return this.boardBlocks();
     if (this.page === 'task') return this.taskBlocks();
-    if (['run', 'inspect'].includes(this.page)) return this.runBlocks();
+    if (runPages.includes(this.page)) return this.runBlocks();
     if (this.page === 'service') return this.serviceBlocks();
     if (this.page === 'commands') return this.commandBlocks();
-    if (this.page === 'detail') return [T(this.detail ?? ''), R(A('back', 'Back to Task / Board', () => this.back()))];
+    if (this.page === 'detail') return [T(this.detail ?? ''), R(A('back', 'Back', () => this.back()))];
     return this.projectBlocks();
   }
   crumbs() {
@@ -710,16 +985,40 @@ export class ThresholdTui {
     const toBoard = p && A('crumb:board', p.name, () => this.openBoard(p.id)), toTask = t?.title && A('crumb:task', t.title, () => this.openTask(t.id));
     if (this.page === 'board') return [toProjects, strong(p?.name ?? 'Board')];
     if (this.page === 'task') return [toProjects, toBoard, strong(t?.title ?? 'Task')].filter(Boolean);
-    if (['run', 'inspect'].includes(this.page)) return [toProjects, toBoard, toTask, strong(`run ${short(this.run?.id)}${this.page === 'inspect' ? `${this.dot}inspect` : ''}`)].filter(Boolean);
+    if (runPages.includes(this.page)) {
+      // A cross-Task jump can be waiting for the new Run while the old
+      // Task is still cached. Never attach that breadcrumb to the new ID.
+      const parents = this.run?.task_id && this.run.task_id === t?.id ? [toBoard, toTask] : [];
+      return [toProjects, ...parents, strong('run '+short(this.run?.id))].filter(Boolean);
+    }
     if (this.page === 'detail') return [toProjects, toBoard, toTask, strong('Detail')].filter(Boolean);
     return [strong({ service: 'Service', commands: 'Commands' }[this.page] ?? 'Projects')];
   }
   hints() {
+    if (this.find) return 'Type to filter    Enter apply    Esc cancel';
+    if (!this.form && !this.edit && this.page === 'collaboration')
+      return this.terminal.columns < 60 ? 'Enter open    Esc Chat    ^P switch' : 'Enter open    Esc Chat    Ctrl+P switch    Ctrl+R refresh    Ctrl+C quit';
+    if (!this.edit && !this.form && this.page === 'board') return this.terminal.columns < 77
+      ? 'Enter Task  R Run  / filter  V view  ^P'
+      : 'Enter Task    R Run    / filter    V view    Ctrl+P switch    Esc back    Ctrl+C quit';
+    if (this.form && !this.edit) return 'Enter select    Tab next    Esc back    Ctrl+C quit';
+    if (this.chatVisible() && (this.focusReset || this.tui.getFocusedComponent() === this.composer)) return this.composer.command
+      ? 'Arrows choose    Tab complete    Enter confirm    Esc literal'
+      : this.terminal.columns < 77 ? 'Enter send  ^J newline  ^P switch  Esc'
+      : 'Enter send    Shift+Enter newline    Ctrl+P switch    Esc back    Ctrl+C quit';
     const hints = this.edit ? [this.edit.commandHint ? 'enter execute' : 'enter newline', `ctrl+s ${this.edit.submitLabel.toLowerCase()}`, 'tab buttons', 'esc keep draft', 'ctrl+c quit UI']
       : ['enter open', 'esc back', this.options.ascii ? 'tab/arrows select' : 'tab/↑↓ select', '/ commands', 'ctrl+r refresh', 'ctrl+c quit UI'];
     return hints.join(this.options.ascii ? '  ' : this.dot);
   }
+  chatVisible() {
+    return this.page === 'run' && !this.edit && !this.form && active(this.run) && this.composer?.runId === this.run.id;
+  }
   preferredZone(zones) {
+    if (this.chatVisible()) return this.composer;
+    if (this.form && ['fresh', 'stop'].includes(this.form.kind)) {
+      const choice = zones.find(z => z.has('cancel'));
+      if (choice) { choice.selected = 'cancel'; return choice; }
+    }
     if (!this.form && this.page === 'run' && zones.includes(this.bottom)) return this.bottom;
     if (!this.form && this.page === 'task' && zones.includes(this.top)) return this.top;
     return [this.doc, this.top, this.bottom].find(z => zones.includes(z));
@@ -728,6 +1027,7 @@ export class ThresholdTui {
     const zones = this.zones ?? [];
     if (zones.length < 2 || !zones.includes(from)) return false;
     const next = zones[(zones.indexOf(from) + step + zones.length) % zones.length];
+    if (next === this.composer) { this.tui.setFocus(next); this.render(); return true; }
     next.selected = step > 0 ? next.actions[0].id : next.actions.at(-1).id;
     this.tui.setFocus(next); next.onMove?.(next.hits.find(h => h.action.id === next.selected)?.y ?? 0); this.tui.requestRender();
     return true;
@@ -738,25 +1038,34 @@ export class ThresholdTui {
     const connection = this.page === 'service' && this.service ? { text: `service ${this.service.state}${this.dot}read ${clock(this.lastRead)}`, short: this.service.state, tone: this.service.state === 'running' ? 'dim' : 'warn' }
       : this.connected ? { text: `connected${this.dot}read ${clock(this.lastRead)}`, short: clock(this.lastRead), tone: 'dim' } : { text: `! offline${this.dot}last read ${clock(this.lastRead)}`, short: '! offline', tone: 'warn' };
     this.bar.setBlocks([bar([{ text: 'threshold', tone: 'focus' }, ...this.crumbs()], [connection])]);
-    this.bar.inert = Boolean(this.edit);
+    this.bar.inert = Boolean(this.edit || this.form || this.find);
+    if (this.find?.kind === 'switch') { this.renderSwitcher(); return; }
     const resources = ['projects', 'service'].includes(this.page) ? this.index.runCounts : this.live?.resources ?? this.board?.resources;
-    this.footer.setBlocks([bar([{ text: this.hints(), tone: 'dim' }], resources ? [{ text: `home: ${resources.unsettled} unsettled`, tone: 'dim' }] : [])]);
+    this.footer.setBlocks([bar([{ text: this.hints(), tone: 'dim' }], resources && columns >= 95 ? [{ text: `home: ${resources.unsettled} unsettled`, tone: 'dim' }] : [])]);
     const notes = [this.gate.pending && T('Submitting one write… do not repeat. Closing may leave the result unconfirmed.', 'warn'),
       this.error && T(this.error, 'error'), this.notice && T(this.notice, 'accent')].filter(Boolean);
     const all = this.blocks();
+    if (this.page === 'board' && !this.form && !this.boardView.expanded) this.loadPreview();
     let top = all.filter(b => b.zone === 'top'), main = all.filter(b => !b.zone), bottom = all.filter(b => b.zone === 'bottom');
     // While editing, the page stays visible as inert context; its own composer controls would duplicate the editor.
     if (this.edit) { main = [...top, ...main]; top = []; bottom = []; }
     else top.push(...notes);
     // Fixed areas keep identity and targets visible; on short or narrow terminals they scroll with the page instead.
     const height = blocks => { if (!blocks.length) return 0; this.measure.setBlocks(blocks); return this.measure.render(columns).length + 1; };
-    if (height(top) + height(bottom) > Math.max(4, Math.floor(rows * 0.4))) { main = [...top, ...main, ...bottom]; top = []; bottom = []; }
+    if (height(top) + height(bottom) > Math.max(4, Math.floor(rows * 0.4))) {
+      if (this.chatVisible() && rows >= 14) {
+        main = [...top.slice(1, top.length - notes.length), ...main];
+        top = [top[0], ...notes].filter(Boolean);
+      } else { main = [...top, ...main, ...bottom]; top = []; bottom = []; }
+    }
     this.top.setBlocks(top.length ? [...top, rule()] : []);
-    this.bottom.setBlocks(bottom.length ? [rule(), ...bottom] : []);
+    this.bottom.setBlocks(bottom.length ? this.chatVisible() ? bottom : [rule(), ...bottom] : []);
     this.doc.inert = Boolean(this.edit);
+    this.top.inert = this.bottom.inert = Boolean(this.find);
     this.doc.setBlocks(main.length ? main : [T('')]);
     if (this.restoreSelection && this.doc.has(this.restoreSelection)) { this.doc.selected = this.restoreSelection; this.restoreSelection = null; }
     const entries = [{ component: this.bar, basis: 'auto', maxSize: 2 }];
+    if (this.find) entries.push({ component: this.find.input, basis: 'auto' });
     if (top.length) entries.push({ component: this.top, basis: 'auto' });
     entries.push({ component: this.scroll, basis: 0, grow: 1, minSize: 2 });
     if (this.edit) {
@@ -765,11 +1074,22 @@ export class ThresholdTui {
         A('edit:cancel', 'Back / keep draft', () => { this.edit = null; this.focusReset = true; this.tui.setFocus(this.doc); }))]);
       entries.push({ component: this.editorHead, basis: 'auto', maxSize: 6 }, { component: this.editor, basis: 'auto', minSize: 3, maxSize: Math.max(5, Math.floor(rows * 0.45)) },
         { component: this.editorActions, basis: 'auto', minSize: 1 });
-    } else if (bottom.length) entries.push({ component: this.bottom, basis: 'auto' });
+    } else {
+      if (this.chatVisible()) {
+        const suggestions = this.composer.suggestions();
+        this.suggestions.setBlocks(suggestions);
+        this.suggestions.focused = true;
+        if (suggestions.length) entries.push({ component: this.suggestions, basis: 'auto', maxSize: 4 });
+        entries.push({ component: this.composer, basis: 'auto', minSize: 3, maxSize: Math.max(5, Math.floor(rows * 0.3))+2 });
+      }
+      if (bottom.length) entries.push({ component: this.bottom, basis: 'auto' });
+    }
     entries.push({ component: this.footer, basis: 'auto', maxSize: 1 });
     this.tui.setLayoutRoot(new VStack(entries));
-    if (!this.edit) {
-      this.zones = [top.length && this.top, this.doc, bottom.length && this.bottom].filter(z => z && z.actions.length);
+    if (this.find) { this.tui.setFocus(this.find.input); }
+    else if (!this.edit) {
+      this.zones = [top.length && this.top, this.doc, this.chatVisible() && this.composer, bottom.length && this.bottom]
+        .filter(z => z && (z === this.composer || z.actions.length));
       const focused = this.tui.getFocusedComponent();
       if (this.focusReset || !this.zones.includes(focused)) {
         const preferred = this.preferredZone(this.zones);
@@ -782,7 +1102,22 @@ export class ThresholdTui {
   async back() {
     if (this.edit) { this.edit = null; this.focusReset = true; this.tui.setFocus(this.doc); return; }
     if (this.form) { this.form = this.form.parent ?? null; this.focusReset = true; return; }
-    if (['run', 'inspect', 'detail'].includes(this.page) && this.task?.project) await this.openTask(this.task.task.id);
+    if (['inspect','collaboration'].includes(this.page)) { await this.runTab('run'); return; }
+    if (this.page === 'board' && (this.boardView.query || this.boardView.filter !== 'All')) { this.changeFilter('All', ''); return; }
+    const target = this.returnTo.at(-1);
+    const here = { run: this.run?.id, task: this.task?.task.id, board: this.project?.id };
+    if (target?.destination === this.page && target.id === here[this.page]) {
+      const origin = this.returnTo.pop();
+      if (runPages.includes(origin.page)) {
+        this.run = { id: origin.run }; this.teamPages = origin.pages; this.live = null; this.team = null; this.composer = null;
+        await this.runTab(origin.page);
+      } else if (origin.page === 'task') await this.openTask(origin.task, origin.tab);
+      else if (origin.page === 'board') await this.openBoard(origin.project);
+      else { this.setPage(origin.page); await this.refresh(); }
+      if (origin.page !== 'run') this.scroll.scrollTo(origin.scrollTop);
+      return;
+    }
+    if (['run', 'detail'].includes(this.page) && this.task?.project) await this.openTask(this.task.task.id);
     else if (this.project && this.page !== 'board') await this.openBoard(this.project.id);
     else { this.setPage('projects'); await this.refresh(); }
   }
@@ -790,6 +1125,14 @@ export class ThresholdTui {
     if (isKeyRelease(data)) return { consume: true };
     if (matchesKey(data, 'ctrl+c')) { this.close(); return { consume: true }; }
     if (this.gate.pending || this.actionPending) return { consume: true };
+    if (this.find) { this.findInput(data); return { consume: true }; }
+    if (this.chatVisible() && this.tui.getFocusedComponent() === this.composer) {
+      if (this.composer.keypress(data)) return { consume: true };
+      if (matchesKey(data, 'tab') || matchesKey(data, 'shift+tab')) {
+        this.focusStep(this.composer, matchesKey(data, 'tab') ? 1 : -1); return { consume: true };
+      }
+      if (!matchesKey(data, 'ctrl+p') && !matchesKey(data, 'ctrl+r') && !matchesKey(data, 'escape')) return;
+    }
     if (matchesKey(data, 'escape')) { this.invoke(() => this.back()); return { consume: true }; }
     if (this.edit) {
       const executeLine = this.edit.commandHint && this.tui.getFocusedComponent() === this.editor && matchesKey(data, 'enter');
@@ -803,8 +1146,27 @@ export class ThresholdTui {
       }
       return;
     }
-    if (matchesKey(data, 'ctrl+p') || data === '/') { this.setPage('commands'); return { consume: true }; }
-    if (matchesKey(data, 'ctrl+r')) { this.invoke(() => this.refresh()); return { consume: true }; }
+    if (this.form) return;
+    if (this.page === 'board' && this.board) {
+      if (data === 'v' || data === 'V') { this.invoke(() => this.toggleDensity()); return { consume: true }; }
+      if (data === 'r' || data === 'R') {
+        const task = this.board.tasks.find(t => 'task:'+t.id === this.doc.selected);
+        const id = this.doc.selected?.startsWith('run:') ? this.doc.selected.slice(4) :
+          this.boardView.expanded ? task?.latestRun?.id : this.boardTarget?.run?.id;
+        if (id) this.invoke(() => this.jumpRun(id));
+        return { consume: true };
+      }
+      if (data === '/') {
+        this.invoke(async () => { if (this.boardView.expanded) await this.toggleDensity(); await this.startFind('filter'); });
+        return { consume: true };
+      }
+    }
+    if (matchesKey(data, 'ctrl+p') || data === '/') { this.startFind(); return { consume: true }; }
+    if (matchesKey(data, 'ctrl+r')) {
+      this.legacyTeam = false;
+      if (this.team?.partial) this.team.observedAt = 0;
+      this.invoke(() => this.refresh()); return { consume: true };
+    }
     return;
   }
 }

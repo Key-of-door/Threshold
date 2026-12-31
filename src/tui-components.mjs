@@ -90,7 +90,10 @@ export class DocumentView {
         const right = styled(b.right);
         const y = lines.length, sub = indent + '    ', subWidth = Math.max(1, width - sub.length);
         // Titles win over metadata: when both do not fit, metadata moves to its own line.
-        if (!right || visibleWidth(left + title) + 2 + visibleWidth(right) <= width) lines.push(right ? pad(left + title, width - visibleWidth(right)) + right : truncateToWidth(left + title, width, this.glyphs.ellipsis));
+        if (b.compact && right && width - visibleWidth(right) >= visibleWidth(left) + 10) {
+          const space = width - visibleWidth(right);
+          lines.push(pad(truncateToWidth(left + title, space - 2, this.glyphs.ellipsis), space) + right);
+        } else if (!right || visibleWidth(left + title) + 2 + visibleWidth(right) <= width) lines.push(right ? pad(left + title, width - visibleWidth(right)) + right : truncateToWidth(left + title, width, this.glyphs.ellipsis));
         else lines.push(truncateToWidth(left + title, width, this.glyphs.ellipsis), sub + truncateToWidth(right, subWidth, this.glyphs.ellipsis));
         hits.push({ x: indent.length, y, width: Math.max(1, width - indent.length), action: a });
         for (const l of b.lines) {
@@ -103,9 +106,13 @@ export class DocumentView {
         let row = '', used = 0; const y = lines.length, rowHits = [];
         const plain = p => p.run ? p.label : clean(p.text);
         const joined = parts => parts.map(plain).join(this.glyphs.crumb);
-        const rightParts = width < 60 ? b.right.map(p => p.short ? { ...p, text: p.short } : p) : b.right;
-        const right = rightParts.map(p => p.run ? s('accent', p.label) : s(p.tone ?? 'dim', clean(p.text))).join(s('dim', '  '));
-        const room = Math.max(1, width - (right ? visibleWidth(right) + 2 : 0));
+        const rightParts = width < 60 ? b.right.map(p => p.short != null ? { ...p, text: p.short } : p) : b.right;
+        const right = rightParts.map(p => {
+          if (!p.run) return s(p.tone ?? 'dim', clean(p.text));
+          return s(p.disabled ? 'dim' : selected(p) && this.focused ? 'selected' : 'accent', ' '+p.label);
+        }).join(s('dim', '  '));
+        const split = rightParts.some(p => p.run) && visibleWidth(right) + 19 > width;
+        const room = Math.max(1, width - (right && !split ? visibleWidth(right) + 2 : 0));
         // Keep the first and current location; collapse middle crumbs before truncating.
         let left = b.left;
         if (left.length > 2 && visibleWidth(joined(left)) > room) {
@@ -121,7 +128,14 @@ export class DocumentView {
           row += text; used += size;
         });
         hits.push(...rowHits);
-        lines.push(right ? pad(truncateToWidth(row, room, this.glyphs.ellipsis), width - visibleWidth(right)) + right : truncateToWidth(row, width, this.glyphs.ellipsis));
+        let offset = Math.max(0, width - visibleWidth(right));
+        for (const p of rightParts) {
+          const size = visibleWidth(plain(p)) + Number(Boolean(p.run));
+          if (p.run && offset < width) hits.push({ x: offset, y: y + Number(split), width: Math.min(size, width-offset), action: p });
+          offset += size + 2;
+        }
+        if (split) lines.push(truncateToWidth(row, width, this.glyphs.ellipsis), truncateToWidth(' '.repeat(Math.max(0, width - visibleWidth(right))) + right, width, ''));
+        else lines.push(right ? truncateToWidth(pad(truncateToWidth(row, room, this.glyphs.ellipsis), width - visibleWidth(right)) + right, width, '') : truncateToWidth(row, width, this.glyphs.ellipsis));
         continue;
       }
       if (b.kind === 'columns') {

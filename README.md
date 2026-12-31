@@ -28,9 +28,9 @@ Run the commands one at a time. Skip setup if Pi already has your model credenti
 
 After `service start`, you can also open `threshold tui` and do the remaining steps there. In the attached CLI, `/detach` leaves the worker running. Use `threshold run stop RUN_ID` to end it.
 
-Use `/task` to revise the criteria, `/plan` to choose an approach, `/goal` and `/pause` to control continuation, or `/fresh` to review a replacement session. In the TUI, choose **Run → Command**.
+Use `/task` to revise the criteria, `/plan` to choose an approach, `/goal` and `/pause` to control continuation, or `/fresh` to review a replacement session. In an interactive Run, type `/` in Chat to see commands.
 
-**New in [alpha.12](docs/release-alpha12.md)** · Follow a busy Project with `threshold board --compact`, check why a Run is waiting with `threshold status --run ID`, and browse earlier work with `threshold checkpoints --task ID`. The [optional scheduler](https://github.com/Key-of-door/Threshold-capability#coordinating-long-work) can request a wake after a worker exits.
+**New in [alpha.13](docs/release-alpha13.md)** · Open [TUI v0.2](docs/tui.md) and choose **Collaboration** to see which workers sent findings, saved checkpoints or exited. Switch Runs with Ctrl+P without losing a draft. Agents can check why a peer cannot wake and detect an older service that ignores Board filters.
 
 ## How it fits together
 
@@ -42,7 +42,7 @@ Pi runs each agent. Threshold stores shared Task records in SQLite. Git holds th
 
 | Environment | Version tested | What ran |
 | --- | --- | --- |
-| Windows x64, Node 24.21.0 | alpha.12 · Pi 1.7.0 | 117 source tests and real Pi workflows against a fresh package install |
+| Windows x64, Node 24.21.0 | alpha.13 · Pi 1.7.0 | Native TUI, source tests and real Pi workflows against a fresh package install |
 | Debian 13.6 x64, Node 24.19.0 | alpha.7 · Pi 0.99.1 | Published npm install, real Pi workers, CLI and TUI |
 | Ubuntu 24.04 x64 on WSL2, Node 24.18.0 | alpha.7 · Pi 0.99.1 | Clean source install and 84 tests |
 
